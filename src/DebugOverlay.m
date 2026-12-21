@@ -92,15 +92,16 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     BOOL enabled = [([defaults objectForKey:LGTConfigEnabledKey] ?: @YES) boolValue];
+    BOOL qkBottomEnabled = [([defaults objectForKey:LGTConfigQKBottomBarEnabledKey] ?: @YES) boolValue];
     BOOL customEnabled = [([defaults objectForKey:LGTConfigCustomBarsEnabledKey] ?: @NO) boolValue];
     BOOL highlight = [([defaults objectForKey:LGTConfigHighlightBarsKey] ?: @NO) boolValue];
     BOOL useClear = [([defaults objectForKey:LGTConfigUseClearStyleKey] ?: @NO) boolValue];
     BOOL interactive = [([defaults objectForKey:LGTConfigInteractiveKey] ?: @YES) boolValue];
     BOOL available = LGT_IsNativeLiquidGlassAvailable();
 
-    NSString *msg = [NSString stringWithFormat:@"UIGlassEffect: %@\n原生栏: %@ | 自定义栏: %@ | 风格: %@ | 交互: %@",
+    NSString *msg = [NSString stringWithFormat:@"UIGlassEffect: %@\n首页底栏: %@ | 其他栏: %@ | 风格: %@ | 交互: %@",
                      available ? @"可用" : @"不可用(已回退模糊)",
-                     enabled ? @"开" : @"关",
+                     qkBottomEnabled ? @"开" : @"关",
                      customEnabled ? @"开" : @"关",
                      useClear ? @"clear" : @"regular",
                      interactive ? @"开" : @"关"];
@@ -109,7 +110,15 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:(customEnabled ? @"关闭自定义栏实验玻璃 (恢复原状)" : @"开启自定义栏实验玻璃")
+    [sheet addAction:[UIAlertAction actionWithTitle:(qkBottomEnabled ? @"🟢 关闭首页底栏液态玻璃" : @"🟢 开启首页底栏液态玻璃")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        [defaults setBool:!qkBottomEnabled forKey:LGTConfigQKBottomBarEnabledKey];
+        LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(customEnabled ? @"关闭其余自定义栏实验玻璃" : @"开启其余自定义栏实验玻璃")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
         (void)action;

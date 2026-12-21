@@ -3,8 +3,9 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /// 用户可在调试面板中切换的配置键（存储在 NSUserDefaults）。
-extern NSString * const LGTConfigEnabledKey;           // BOOL, 默认 YES（原生 UITabBar/UINavigationBar）
-extern NSString * const LGTConfigCustomBarsEnabledKey; // BOOL, 默认 NO（避免未精调自定义栏出现异常）
+extern NSString * const LGTConfigEnabledKey;           // BOOL, 默认 YES（总开关 / 原生栏）
+extern NSString * const LGTConfigQKBottomBarEnabledKey; // BOOL, 默认 YES（已精准适配的 QKCloudHomeBottomBar）
+extern NSString * const LGTConfigCustomBarsEnabledKey; // BOOL, 默认 NO（其他未精调自定义栏）
 extern NSString * const LGTConfigHighlightBarsKey;     // BOOL, 默认 NO（给目标自定义栏加彩色定位框）
 extern NSString * const LGTConfigUseClearStyleKey;     // BOOL, 默认 NO (regular)
 extern NSString * const LGTConfigInteractiveKey;       // BOOL, 默认 YES
@@ -27,6 +28,9 @@ void LGT_ApplyLiquidGlassToTabBar(UITabBar *tabBar);
 
 /// 为 UINavigationBar 应用原生 iOS 26+ Liquid Glass 悬浮背景。
 void LGT_ApplyLiquidGlassToNavigationBar(UINavigationBar *navBar);
+
+/// 为已完成子视图分析的 QKCloudHomeBottomBar 应用精准的原生 Liquid Glass 悬浮胶囊底栏。
+void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar);
 
 /// 为任意自定义导航栏/底栏 UIView 应用原生 Liquid Glass 背景，并保守地透明化明显背景层。
 void LGT_ApplyLiquidGlassToCustomBar(UIView *bar,

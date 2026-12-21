@@ -126,6 +126,12 @@ static void LGT_ApplyForSpec(UIView *bar, LGTCustomBarID barID) {
 
     LGT_UpdateDebugBorder(bar, barID);
 
+    // 已完成子视图精调的首页底栏：走专属适配器，默认开启
+    if (barID == LGTCustomBarQKCloudHomeBottomBar) {
+        LGT_ApplyLiquidGlassToQKBottomBar(bar);
+        return;
+    }
+
     // 若外层容器（如 QKMutilWindowControlBar）内部已嵌套了另一条可见的目标栏，跳过外层避免双层叠玻璃
     if (barID == LGTCustomBarQKMutilWindowControlBar || barID == LGTCustomBarQKCloudHMTopBarCard) {
         if (LGT_HasVisibleTargetBarDescendant(bar, barID)) {
@@ -152,10 +158,6 @@ static void LGT_ApplyForSpec(UIView *bar, LGTCustomBarID barID) {
     } else if (barID == LGTCustomBarQKCloudHMTopBarCard) {
         insets = UIEdgeInsetsZero;
         cornerRadius = 26.0;
-    } else if (barID == LGTCustomBarQKCloudHomeBottomBar) {
-        CGFloat bottomInset = MAX(safeBottom - 8.0, 8.0);
-        insets = UIEdgeInsetsMake(6.0, 14.0, bottomInset, 14.0);
-        cornerRadius = 28.0;
     } else if (barID == LGTCustomBarQKMutilWindowControlBar) {
         CGFloat bottomInset = MAX(safeBottom - 8.0, 8.0);
         insets = UIEdgeInsetsMake(8.0, 14.0, bottomInset, 14.0);
