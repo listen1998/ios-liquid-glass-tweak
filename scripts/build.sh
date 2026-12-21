@@ -50,6 +50,7 @@ xcrun -sdk iphoneos clang -dynamiclib \
   -Wall -Wextra \
   -framework Foundation \
   -framework UIKit \
+  -framework CoreGraphics \
   -framework QuartzCore \
   -install_name "@rpath/${TWEAK_NAME}.dylib" \
   -o "${OUT_DYLIB}" \
