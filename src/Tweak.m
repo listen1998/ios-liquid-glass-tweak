@@ -46,6 +46,7 @@ static void LiquidGlassTweakInit(void) {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification * _Nonnull note) {
+                        (void)note;
                         NSLog(@"[LiquidGlassTweak] Loaded. UIGlassEffect available: %@",
                               LGT_IsNativeLiquidGlassAvailable() ? @"YES" : @"NO");
                         LGT_InstallDebugOverlay();

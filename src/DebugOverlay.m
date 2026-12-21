@@ -89,9 +89,9 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
     UIViewController *topVC = LGT_TopViewController(window.rootViewController);
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    BOOL enabled = ([defaults objectForKey:LGTConfigEnabledKey] ?: @YES).boolValue;
-    BOOL useClear = ([defaults objectForKey:LGTConfigUseClearStyleKey] ?: @NO).boolValue;
-    BOOL interactive = ([defaults objectForKey:LGTConfigInteractiveKey] ?: @YES).boolValue;
+    BOOL enabled = [([defaults objectForKey:LGTConfigEnabledKey] ?: @YES) boolValue];
+    BOOL useClear = [([defaults objectForKey:LGTConfigUseClearStyleKey] ?: @NO) boolValue];
+    BOOL interactive = [([defaults objectForKey:LGTConfigInteractiveKey] ?: @YES) boolValue];
     BOOL available = LGT_IsNativeLiquidGlassAvailable();
 
     NSString *msg = [NSString stringWithFormat:@"UIGlassEffect: %@\n当前状态: %@ | 风格: %@ | 交互: %@",
@@ -107,6 +107,7 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
     [sheet addAction:[UIAlertAction actionWithTitle:(enabled ? @"关闭液态玻璃" : @"开启液态玻璃")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
         [defaults setBool:!enabled forKey:LGTConfigEnabledKey];
         LGT_RefreshAllBars();
     }]];
@@ -114,6 +115,7 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
     [sheet addAction:[UIAlertAction actionWithTitle:(useClear ? @"切换为 Regular 玻璃" : @"切换为 Clear 高透玻璃")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
         [defaults setBool:!useClear forKey:LGTConfigUseClearStyleKey];
         LGT_RefreshAllBars();
     }]];
@@ -121,6 +123,7 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
     [sheet addAction:[UIAlertAction actionWithTitle:(interactive ? @"关闭交互弹性 (interactive)" : @"开启交互弹性 (interactive)")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
         [defaults setBool:!interactive forKey:LGTConfigInteractiveKey];
         LGT_RefreshAllBars();
     }]];
@@ -128,6 +131,7 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
     [sheet addAction:[UIAlertAction actionWithTitle:@"扫描疑似导航栏/底栏类名"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
         NSString *report = LGT_SummarizeBarCandidates(window);
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"导航栏候选视图"
                                                                        message:report
@@ -135,6 +139,7 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
         [alert addAction:[UIAlertAction actionWithTitle:@"复制"
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
             [UIPasteboard generalPasteboard].string = report;
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
@@ -181,11 +186,13 @@ static void LGT_ShowStartupBadge(UIWindow *window) {
     [UIView animateWithDuration:0.25 animations:^{
         badge.alpha = 1.0;
     } completion:^(BOOL finished) {
+        (void)finished;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [UIView animateWithDuration:0.3 animations:^{
                 badge.alpha = 0.0;
             } completion:^(BOOL done) {
+                (void)done;
                 [badge removeFromSuperview];
             }];
         });
