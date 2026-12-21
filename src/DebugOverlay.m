@@ -1,0 +1,214 @@
+#import "DebugOverlay.h"
+#import "GlassNavBar.h"
+#import <objc/runtime.h>
+
+static const void *kLGTGestureInstalledKey = &kLGTGestureInstalledKey;
+
+@interface LGTDebugHandler : NSObject
++ (instancetype)shared;
+- (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)gesture;
+@end
+
+static UIWindow *LGT_FindActiveKeyWindow(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (ws.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *w in ws.windows) {
+            if (w.isKeyWindow) return w;
+            if (!fallback && !w.hidden) fallback = w;
+        }
+    }
+    return fallback;
+}
+
+static UIViewController *LGT_TopViewController(UIViewController *root) {
+    while (root.presentedViewController) {
+        root = root.presentedViewController;
+    }
+    if ([root isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)root;
+        if (nav.visibleViewController) return LGT_TopViewController(nav.visibleViewController);
+    }
+    if ([root isKindOfClass:[UITabBarController class]]) {
+        UITabBarController *tab = (UITabBarController *)root;
+        if (tab.selectedViewController) return LGT_TopViewController(tab.selectedViewController);
+    }
+    return root;
+}
+
+static NSString *LGT_SummarizeBarCandidates(UIView *root) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    CGFloat screenH = root.bounds.size.height;
+
+    while (queue.count > 0 && lines.count < 25) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+
+        NSString *clsName = NSStringFromClass([v class]);
+        CGRect frameInRoot = [v convertRect:v.bounds toView:root];
+        BOOL isKnownBar = [v isKindOfClass:[UITabBar class]] || [v isKindOfClass:[UINavigationBar class]];
+        BOOL looksLikeBar = (frameInRoot.size.width >= root.bounds.size.width * 0.7 &&
+                             frameInRoot.size.height >= 36.0 &&
+                             frameInRoot.size.height <= 130.0 &&
+                             (frameInRoot.origin.y <= 120.0 ||
+                              CGRectGetMaxY(frameInRoot) >= screenH - 120.0));
+        if (isKnownBar || (looksLikeBar && ([clsName.lowercaseString containsString:@"bar"] ||
+                                            [clsName.lowercaseString containsString:@"nav"] ||
+                                            [clsName.lowercaseString containsString:@"tab"]))) {
+            [lines addObject:[NSString stringWithFormat:@"%@ (y=%.0f h=%.0f w=%.0f)",
+                              clsName, frameInRoot.origin.y, frameInRoot.size.height, frameInRoot.size.width]];
+        }
+        [queue addObjectsFromArray:v.subviews];
+    }
+
+    if (lines.count == 0) {
+        return @"未检测到明显的原生/疑似导航栏。\n如果宿主使用 Flutter/RN/完全自绘底栏，建议注入 FLEX 进一步定位视图类名。";
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+@implementation LGTDebugHandler
+
++ (instancetype)shared {
+    static LGTDebugHandler *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[LGTDebugHandler alloc] init];
+    });
+    return instance;
+}
+
+- (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+
+    UIWindow *window = LGT_FindActiveKeyWindow();
+    if (!window || !window.rootViewController) return;
+    UIViewController *topVC = LGT_TopViewController(window.rootViewController);
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL enabled = ([defaults objectForKey:LGTConfigEnabledKey] ?: @YES).boolValue;
+    BOOL useClear = ([defaults objectForKey:LGTConfigUseClearStyleKey] ?: @NO).boolValue;
+    BOOL interactive = ([defaults objectForKey:LGTConfigInteractiveKey] ?: @YES).boolValue;
+    BOOL available = LGT_IsNativeLiquidGlassAvailable();
+
+    NSString *msg = [NSString stringWithFormat:@"UIGlassEffect: %@\n当前状态: %@ | 风格: %@ | 交互: %@",
+                     available ? @"可用" : @"不可用(已回退模糊)",
+                     enabled ? @"开启" : @"关闭",
+                     useClear ? @"clear" : @"regular",
+                     interactive ? @"开启" : @"关闭"];
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"LiquidGlassTweak 设置"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(enabled ? @"关闭液态玻璃" : @"开启液态玻璃")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        [defaults setBool:!enabled forKey:LGTConfigEnabledKey];
+        LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(useClear ? @"切换为 Regular 玻璃" : @"切换为 Clear 高透玻璃")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        [defaults setBool:!useClear forKey:LGTConfigUseClearStyleKey];
+        LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(interactive ? @"关闭交互弹性 (interactive)" : @"开启交互弹性 (interactive)")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        [defaults setBool:!interactive forKey:LGTConfigInteractiveKey];
+        LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"扫描疑似导航栏/底栏类名"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        NSString *report = LGT_SummarizeBarCandidates(window);
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"导航栏候选视图"
+                                                                       message:report
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"复制"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction * _Nonnull a) {
+            [UIPasteboard generalPasteboard].string = report;
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
+                                                  style:UIAlertActionStyleCancel
+                                                handler:nil]];
+        [topVC presentViewController:alert animated:YES completion:nil];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = window;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(window.bounds),
+                                                                    CGRectGetMidY(window.bounds), 1, 1);
+    }
+
+    [topVC presentViewController:sheet animated:YES completion:nil];
+}
+
+@end
+
+static void LGT_ShowStartupBadge(UIWindow *window) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id val = [defaults objectForKey:LGTConfigShowBadgeKey];
+    if (val && ![val boolValue]) return;
+
+    BOOL glassOK = LGT_IsNativeLiquidGlassAvailable();
+    CGFloat topY = MAX(window.safeAreaInsets.top + 8.0, 56.0);
+    CGFloat width = MIN(window.bounds.size.width - 40.0, 300.0);
+    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake((window.bounds.size.width - width) * 0.5, topY, width, 34.0)];
+    badge.text = glassOK ? @"LiquidGlassTweak 已加载 · UIGlassEffect 就绪"
+                         : @"LiquidGlassTweak 已加载 · 模糊回退模式";
+    badge.textColor = [UIColor whiteColor];
+    badge.backgroundColor = [glassOK ? [UIColor systemGreenColor] : [UIColor systemOrangeColor] colorWithAlphaComponent:0.88];
+    badge.font = [UIFont boldSystemFontOfSize:12.5];
+    badge.textAlignment = NSTextAlignmentCenter;
+    badge.layer.cornerRadius = 17.0;
+    badge.clipsToBounds = YES;
+    badge.alpha = 0.0;
+    [window addSubview:badge];
+
+    [UIView animateWithDuration:0.25 animations:^{
+        badge.alpha = 1.0;
+    } completion:^(BOOL finished) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.3 animations:^{
+                badge.alpha = 0.0;
+            } completion:^(BOOL done) {
+                [badge removeFromSuperview];
+            }];
+        });
+    }];
+}
+
+void LGT_InstallDebugOverlay(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIWindow *window = LGT_FindActiveKeyWindow();
+        if (!window) return;
+
+        if (!objc_getAssociatedObject(window, kLGTGestureInstalledKey)) {
+            UILongPressGestureRecognizer *press =
+                [[UILongPressGestureRecognizer alloc] initWithTarget:[LGTDebugHandler shared]
+                                                              action:@selector(handleThreeFingerLongPress:)];
+            press.numberOfTouchesRequired = 3;
+            press.minimumPressDuration = 0.8;
+            press.cancelsTouchesInView = NO;
+            [window addGestureRecognizer:press];
+            objc_setAssociatedObject(window, kLGTGestureInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+
+        LGT_ShowStartupBadge(window);
+    });
+}
