@@ -1,6 +1,7 @@
 #import "DebugOverlay.h"
 #import "GlassNavBar.h"
 #import "AppBarHooks.h"
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 static const void *kLGTGestureInstalledKey = &kLGTGestureInstalledKey;
@@ -148,24 +149,78 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
         LGT_RefreshAllBars();
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"导出目标栏子视图树 (用于精调)"
+    BOOL flexLoaded = (NSClassFromString(@"FLEXManager") != nil);
+    [sheet addAction:[UIAlertAction actionWithTitle:(flexLoaded ? @"打开 FLEX 调试器" : @"打开 FLEX 调试器 (需先注入 FLEX.dylib)")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
         (void)action;
-        NSString *report = LGT_DumpTargetBarTrees(window);
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"目标栏子视图树"
-                                                                       message:report
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"复制"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction * _Nonnull a) {
+        Class flexCls = NSClassFromString(@"FLEXManager");
+        SEL sharedSel = @selector(sharedManager);
+        SEL showSel = @selector(showExplorer);
+        if (flexCls && [flexCls respondsToSelector:sharedSel]) {
+            id (*getShared)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+            id mgr = getShared(flexCls, sharedSel);
+            if (mgr && [mgr respondsToSelector:showSel]) {
+                void (*show)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+                show(mgr, showSel);
+                return;
+            }
+        }
+        UIAlertController *tip = [UIAlertController alertControllerWithTitle:@"未检测到 FLEX"
+                                                                     message:@"请先从 GitHub Actions 的 Build FLEX workflow 下载 FLEX.dylib，并与 LiquidGlassTweak.dylib 一起注入到 IPA 中。"
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+        [tip addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+        [topVC presentViewController:tip animated:YES completion:nil];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"导出指定颜色栏的子视图树…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"选择要导出的目标栏"
+                                                                        message:@"颜色与定位框边框一一对应"
+                                                                 preferredStyle:UIAlertControllerStyleActionSheet];
+        void (^presentReport)(NSString *, NSString *) = ^(NSString *title, NSString *report) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                           message:report
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"复制"
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction * _Nonnull a) {
+                (void)a;
+                [UIPasteboard generalPasteboard].string = report;
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
+                                                      style:UIAlertActionStyleCancel
+                                                    handler:nil]];
+            [topVC presentViewController:alert animated:YES completion:nil];
+        };
+
+        for (NSDictionary<NSString *, NSString *> *entry in LGT_TargetBarMenuEntries()) {
+            NSString *title = entry[@"title"];
+            NSString *clsName = entry[@"className"];
+            [picker addAction:[UIAlertAction actionWithTitle:title
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(UIAlertAction * _Nonnull a) {
+                (void)a;
+                presentReport(title, LGT_DumpSingleTargetBarTree(window, clsName));
+            }]];
+        }
+        [picker addAction:[UIAlertAction actionWithTitle:@"全部目标栏 (简略)"
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction * _Nonnull a) {
             (void)a;
-            [UIPasteboard generalPasteboard].string = report;
+            presentReport(@"全部目标栏", LGT_DumpTargetBarTrees(window));
         }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
-                                                  style:UIAlertActionStyleCancel
-                                                handler:nil]];
-        [topVC presentViewController:alert animated:YES completion:nil];
+        [picker addAction:[UIAlertAction actionWithTitle:@"取消"
+                                                   style:UIAlertActionStyleCancel
+                                                 handler:nil]];
+        if (picker.popoverPresentationController) {
+            picker.popoverPresentationController.sourceView = window;
+            picker.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(window.bounds),
+                                                                         CGRectGetMidY(window.bounds), 1, 1);
+        }
+        [topVC presentViewController:picker animated:YES completion:nil];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"扫描疑似导航栏/底栏类名"

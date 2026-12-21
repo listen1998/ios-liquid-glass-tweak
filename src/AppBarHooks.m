@@ -14,6 +14,7 @@ typedef NS_ENUM(NSUInteger, LGTCustomBarID) {
 
 typedef struct {
     const char *className;
+    const char *colorLabel;
     LGTGlassBarStyle style;
     BOOL isBottomBar;
     BOOL isSearchBar;
@@ -22,30 +23,35 @@ typedef struct {
 static const LGTCustomBarSpec kBarSpecs[LGTCustomBarCount] = {
     [LGTCustomBarCommonPageTopBar] = {
         .className   = "CommonPageTopBar",       // y=54 h=60 w=402
+        .colorLabel  = "🔴",
         .style       = LGTGlassBarStylePill,
         .isBottomBar = NO,
         .isSearchBar = NO,
     },
     [LGTCustomBarQKCloudHMTopBarCard] = {
         .className   = "QKCloudHMTopBarCard",    // y=0 h=122 w=402
+        .colorLabel  = "🔵",
         .style       = LGTGlassBarStyleTopSheet,
         .isBottomBar = NO,
         .isSearchBar = NO,
     },
     [LGTCustomBarQKCloudHMCustomSearchBar] = {
         .className   = "QKCloudHMCustomSearchBar", // h=40 w=378
+        .colorLabel  = "🟡",
         .style       = LGTGlassBarStylePill,
         .isBottomBar = NO,
         .isSearchBar = YES,
     },
     [LGTCustomBarQKCloudHomeBottomBar] = {
         .className   = "QKCloudHomeBottomBar",   // y=776 h=98 w=402
+        .colorLabel  = "🟢",
         .style       = LGTGlassBarStylePill,
         .isBottomBar = YES,
         .isSearchBar = NO,
     },
     [LGTCustomBarQKMutilWindowControlBar] = {
         .className   = "QKMutilWindowControlBar", // y=755 h=119 w=402
+        .colorLabel  = "🟣",
         .style       = LGTGlassBarStyleRoundedRect,
         .isBottomBar = YES,
         .isSearchBar = NO,
@@ -226,8 +232,9 @@ static void LGT_AppendViewTree(UIView *view,
                                UIView *root,
                                NSUInteger depth,
                                NSUInteger maxDepth,
+                               NSUInteger maxLines,
                                NSMutableArray<NSString *> *outLines) {
-    if (!view || outLines.count >= 120) return;
+    if (!view || outLines.count >= maxLines) return;
 
     NSMutableString *indent = [NSMutableString string];
     for (NSUInteger i = 0; i < depth; i++) [indent appendString:@"  "];
@@ -270,8 +277,50 @@ static void LGT_AppendViewTree(UIView *view,
 
     if (depth >= maxDepth) return;
     for (UIView *sub in view.subviews) {
-        LGT_AppendViewTree(sub, root, depth + 1, maxDepth, outLines);
+        LGT_AppendViewTree(sub, root, depth + 1, maxDepth, maxLines, outLines);
     }
+}
+
+NSArray<NSDictionary<NSString *, NSString *> *> *LGT_TargetBarMenuEntries(void) {
+    NSMutableArray *entries = [NSMutableArray arrayWithCapacity:LGTCustomBarCount];
+    for (NSUInteger i = 0; i < LGTCustomBarCount; i++) {
+        NSString *clsName = [NSString stringWithUTF8String:kBarSpecs[i].className];
+        NSString *emoji = [NSString stringWithUTF8String:kBarSpecs[i].colorLabel];
+        [entries addObject:@{
+            @"title": [NSString stringWithFormat:@"%@ %@", emoji, clsName],
+            @"className": clsName,
+        }];
+    }
+    return entries;
+}
+
+NSString *LGT_DumpSingleTargetBarTree(UIView *root, NSString *targetClassName) {
+    if (!root || targetClassName.length == 0) return @"参数无效";
+    Class targetCls = NSClassFromString(targetClassName);
+    if (!targetCls) {
+        return [NSString stringWithFormat:@"当前进程中未找到类：%@", targetClassName];
+    }
+
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    NSUInteger found = 0;
+
+    while (queue.count > 0 && lines.count < 220) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+
+        if ([v isKindOfClass:targetCls]) {
+            found++;
+            if (lines.count > 0) [lines addObject:@"---"];
+            LGT_AppendViewTree(v, root, 0, 5, 220, lines);
+        }
+        [queue addObjectsFromArray:v.subviews];
+    }
+
+    if (found == 0) {
+        return [NSString stringWithFormat:@"当前页面未找到 %@ 实例。", targetClassName];
+    }
+    return [lines componentsJoinedByString:@"\n"];
 }
 
 NSString *LGT_DumpTargetBarTrees(UIView *root) {
@@ -281,7 +330,7 @@ NSString *LGT_DumpTargetBarTrees(UIView *root) {
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
     NSUInteger found = 0;
 
-    while (queue.count > 0 && lines.count < 120) {
+    while (queue.count > 0 && lines.count < 160) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
 
@@ -292,7 +341,11 @@ NSString *LGT_DumpTargetBarTrees(UIView *root) {
         if (matched) {
             found++;
             if (lines.count > 0) [lines addObject:@"---"];
-            LGT_AppendViewTree(v, root, 0, 3, lines);
+            if (barID < LGTCustomBarCount) {
+                [lines addObject:[NSString stringWithFormat:@"[%s %s]",
+                                  kBarSpecs[barID].colorLabel, kBarSpecs[barID].className]];
+            }
+            LGT_AppendViewTree(v, root, 0, 3, 160, lines);
         }
         [queue addObjectsFromArray:v.subviews];
     }
