@@ -1,4 +1,5 @@
 #import "GlassNavBar.h"
+#import "AppBarHooks.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -9,6 +10,7 @@ NSString * const LGTConfigShowBadgeKey     = @"com.lgt.showBadge";
 
 static const void *kLGTGlassViewKey = &kLGTGlassViewKey;
 static const void *kLGTAppliedStyleKey = &kLGTAppliedStyleKey;
+static const void *kLGTSavedViewsKey = &kLGTSavedViewsKey;
 
 static BOOL LGT_BoolConfig(NSString *key, BOOL defaultValue) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -62,38 +64,165 @@ static UIVisualEffect *LGT_CreateGlassEffect(BOOL useClearStyle, BOOL interactiv
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
 }
 
+static void LGT_SaveOriginalState(UIView *hostBar, UIView *target) {
+    if (!hostBar || !target) return;
+    NSMapTable<UIView *, NSDictionary *> *saved = objc_getAssociatedObject(hostBar, kLGTSavedViewsKey);
+    if (!saved) {
+        saved = [NSMapTable weakToStrongObjectsMapTable];
+        objc_setAssociatedObject(hostBar, kLGTSavedViewsKey, saved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if ([saved objectForKey:target]) return;
+    [saved setObject:@{
+        @"bg": target.backgroundColor ?: (id)[NSNull null],
+        @"alpha": @(target.alpha),
+        @"hidden": @(target.hidden),
+    } forKey:target];
+}
+
+static void LGT_RestoreOriginalStates(UIView *hostBar) {
+    if (!hostBar) return;
+    NSMapTable<UIView *, NSDictionary *> *saved = objc_getAssociatedObject(hostBar, kLGTSavedViewsKey);
+    if (!saved) return;
+    for (UIView *v in saved) {
+        NSDictionary *entry = [saved objectForKey:v];
+        if (!entry) continue;
+        id bg = entry[@"bg"];
+        v.backgroundColor = (bg == [NSNull null]) ? nil : (UIColor *)bg;
+        v.alpha = [entry[@"alpha"] doubleValue];
+        v.hidden = [entry[@"hidden"] boolValue];
+    }
+    objc_setAssociatedObject(hostBar, kLGTSavedViewsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static BOOL LGT_IsNonClearColor(UIColor *color) {
+    if (!color) return NO;
+    CGFloat a = 0;
+    if ([color getWhite:NULL alpha:&a]) {
+        return a > 0.01;
+    }
+    return CGColorGetAlpha(color.CGColor) > 0.01;
+}
+
+static BOOL LGT_HasInteractiveDescendant(UIView *view) {
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UIControl class]] ||
+            [sub isKindOfClass:[UILabel class]] ||
+            [sub isKindOfClass:[UITextField class]] ||
+            [sub isKindOfClass:[UITextView class]] ||
+            [sub isKindOfClass:[UIScrollView class]]) {
+            return YES;
+        }
+        if (LGT_HasInteractiveDescendant(sub)) return YES;
+    }
+    return NO;
+}
+
+static void LGT_NeutralizeBackgroundSubviews(UIView *bar, UIView *container, NSUInteger depth) {
+    if (!bar || !container || depth > 1) return;
+    CGFloat barW = bar.bounds.size.width;
+    CGFloat barH = bar.bounds.size.height;
+    if (barW <= 1.0 || barH <= 1.0) return;
+
+    for (UIView *sub in container.subviews) {
+        if (sub.tag == LGTGlassViewTag) continue;
+        if ([sub isKindOfClass:[UIControl class]] ||
+            [sub isKindOfClass:[UILabel class]] ||
+            [sub isKindOfClass:[UITextField class]] ||
+            [sub isKindOfClass:[UITextView class]] ||
+            [sub isKindOfClass:[UIScrollView class]] ||
+            [sub isKindOfClass:[UIStackView class]]) {
+            continue;
+        }
+
+        CGRect f = [sub convertRect:sub.bounds toView:bar];
+        BOOL coversWidth = f.size.width >= barW * 0.82;
+        BOOL coversHeight = f.size.height >= barH * 0.65;
+        BOOL isHairline = coversWidth && f.size.height > 0.0 && f.size.height <= 1.5;
+
+        // 1. 隐藏原生的细分割线
+        if (isHairline) {
+            if (sub.alpha > 0.01) {
+                LGT_SaveOriginalState(bar, sub);
+                sub.alpha = 0.0;
+            }
+            continue;
+        }
+
+        if (!coversWidth || !coversHeight) continue;
+
+        // 2. 透明化已有的大面积毛玻璃背景视图
+        if ([sub isKindOfClass:[UIVisualEffectView class]]) {
+            if (sub.alpha > 0.01) {
+                LGT_SaveOriginalState(bar, sub);
+                sub.alpha = 0.0;
+            }
+            continue;
+        }
+
+        // 3. 透明化不含交互控件的大面积背景图片
+        if ([sub isKindOfClass:[UIImageView class]]) {
+            if (!LGT_HasInteractiveDescendant(sub) && sub.alpha > 0.01) {
+                LGT_SaveOriginalState(bar, sub);
+                sub.alpha = 0.0;
+            }
+            continue;
+        }
+
+        // 4. 清空大面积容器自身的实色背景，并向下探测一层（仅非交互背景容器）
+        if (LGT_IsNonClearColor(sub.backgroundColor)) {
+            LGT_SaveOriginalState(bar, sub);
+            sub.backgroundColor = [UIColor clearColor];
+        }
+        if (sub.subviews.count > 0 && sub.subviews.count <= 4 && !LGT_HasInteractiveDescendant(sub)) {
+            LGT_NeutralizeBackgroundSubviews(bar, sub, depth + 1);
+        }
+    }
+}
+
 static void LGT_HideDefaultBarBackgroundSubviews(UIView *bar) {
     Class barBgCls = NSClassFromString(@"_UIBarBackground");
     for (UIView *sub in bar.subviews) {
         if (barBgCls && [sub isKindOfClass:barBgCls]) {
+            LGT_SaveOriginalState(bar, sub);
             sub.hidden = YES;
             sub.alpha = 0.0;
         }
     }
 }
 
-static void LGT_EnsureGlassViewOnBar(UIView *bar, UIEdgeInsets insets, CGFloat cornerRadius, BOOL pill) {
-    BOOL enabled = LGT_BoolConfig(LGTConfigEnabledKey, YES);
-    UIVisualEffectView *glassView = objc_getAssociatedObject(bar, kLGTGlassViewKey);
+void LGT_RemoveLiquidGlassFromView(UIView *view) {
+    if (!view) return;
+    UIVisualEffectView *glassView = objc_getAssociatedObject(view, kLGTGlassViewKey);
+    if (glassView) {
+        [glassView removeFromSuperview];
+        objc_setAssociatedObject(view, kLGTGlassViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, kLGTAppliedStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    LGT_RestoreOriginalStates(view);
+}
 
+static void LGT_EnsureGlassViewOnBar(UIView *bar,
+                                     UIEdgeInsets insets,
+                                     CGFloat cornerRadius,
+                                     LGTGlassBarStyle style) {
+    BOOL enabled = LGT_BoolConfig(LGTConfigEnabledKey, YES);
     if (!enabled) {
-        if (glassView) {
-            [glassView removeFromSuperview];
-            objc_setAssociatedObject(bar, kLGTGlassViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(bar, kLGTAppliedStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
+        LGT_RemoveLiquidGlassFromView(bar);
         return;
     }
 
+    UIVisualEffectView *glassView = objc_getAssociatedObject(bar, kLGTGlassViewKey);
     BOOL useClear = LGT_BoolConfig(LGTConfigUseClearStyleKey, NO);
     BOOL interactive = LGT_BoolConfig(LGTConfigInteractiveKey, YES);
-    NSString *styleKey = [NSString stringWithFormat:@"%d-%d-%d",
+    NSString *styleKey = [NSString stringWithFormat:@"%d-%d-%d-%ld",
                           (int)useClear,
                           (int)interactive,
-                          (int)UIAccessibilityIsReduceTransparencyEnabled()];
+                          (int)UIAccessibilityIsReduceTransparencyEnabled(),
+                          (long)style];
 
     if (!glassView) {
         glassView = [[UIVisualEffectView alloc] initWithEffect:LGT_CreateGlassEffect(useClear, interactive)];
+        glassView.tag = LGTGlassViewTag;
         glassView.userInteractionEnabled = NO;
         glassView.clipsToBounds = YES;
         glassView.layer.cornerCurve = kCACornerCurveContinuous;
@@ -118,18 +247,29 @@ static void LGT_EnsureGlassViewOnBar(UIView *bar, UIEdgeInsets insets, CGFloat c
     }
 
     glassView.frame = targetFrame;
-    glassView.layer.cornerRadius = pill ? (targetFrame.size.height * 0.5) : cornerRadius;
+    if (style == LGTGlassBarStylePill) {
+        glassView.layer.cornerRadius = targetFrame.size.height * 0.5;
+        glassView.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
+                                          kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    } else if (style == LGTGlassBarStyleTopSheet) {
+        glassView.layer.cornerRadius = cornerRadius;
+        glassView.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    } else {
+        glassView.layer.cornerRadius = MIN(cornerRadius, targetFrame.size.height * 0.5);
+        glassView.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
+                                          kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    }
 }
 
 void LGT_ApplyLiquidGlassToTabBar(UITabBar *tabBar) {
     if (!tabBar) return;
 
     if (!LGT_BoolConfig(LGTConfigEnabledKey, YES)) {
-        LGT_EnsureGlassViewOnBar(tabBar, UIEdgeInsetsZero, 0, NO);
+        LGT_RemoveLiquidGlassFromView(tabBar);
         return;
     }
 
-    // 清理旧的实色/毛玻璃外观，避免遮挡 Liquid Glass 折射
+    LGT_SaveOriginalState(tabBar, tabBar);
     tabBar.backgroundColor = [UIColor clearColor];
     tabBar.backgroundImage = [[UIImage alloc] init];
     tabBar.shadowImage = [[UIImage alloc] init];
@@ -144,17 +284,18 @@ void LGT_ApplyLiquidGlassToTabBar(UITabBar *tabBar) {
 
     CGFloat bottomInset = MAX(tabBar.safeAreaInsets.bottom, 6.0);
     UIEdgeInsets insets = UIEdgeInsetsMake(2.0, 14.0, bottomInset, 14.0);
-    LGT_EnsureGlassViewOnBar(tabBar, insets, 26.0, YES);
+    LGT_EnsureGlassViewOnBar(tabBar, insets, 26.0, LGTGlassBarStylePill);
 }
 
 void LGT_ApplyLiquidGlassToNavigationBar(UINavigationBar *navBar) {
     if (!navBar) return;
 
     if (!LGT_BoolConfig(LGTConfigEnabledKey, YES)) {
-        LGT_EnsureGlassViewOnBar(navBar, UIEdgeInsetsZero, 0, NO);
+        LGT_RemoveLiquidGlassFromView(navBar);
         return;
     }
 
+    LGT_SaveOriginalState(navBar, navBar);
     navBar.backgroundColor = [UIColor clearColor];
     [navBar setBackgroundImage:[[UIImage alloc] init] forBarMetrics:UIBarMetricsDefault];
     navBar.shadowImage = [[UIImage alloc] init];
@@ -170,7 +311,28 @@ void LGT_ApplyLiquidGlassToNavigationBar(UINavigationBar *navBar) {
     LGT_HideDefaultBarBackgroundSubviews(navBar);
 
     UIEdgeInsets insets = UIEdgeInsetsMake(2.0, 12.0, 4.0, 12.0);
-    LGT_EnsureGlassViewOnBar(navBar, insets, 22.0, YES);
+    LGT_EnsureGlassViewOnBar(navBar, insets, 22.0, LGTGlassBarStylePill);
+}
+
+void LGT_ApplyLiquidGlassToCustomBar(UIView *bar,
+                                     UIEdgeInsets insets,
+                                     CGFloat cornerRadius,
+                                     LGTGlassBarStyle style) {
+    if (!bar) return;
+
+    if (!LGT_BoolConfig(LGTConfigEnabledKey, YES)) {
+        LGT_RemoveLiquidGlassFromView(bar);
+        return;
+    }
+
+    if (LGT_IsNonClearColor(bar.backgroundColor)) {
+        LGT_SaveOriginalState(bar, bar);
+        bar.backgroundColor = [UIColor clearColor];
+    }
+    bar.clipsToBounds = NO;
+
+    LGT_NeutralizeBackgroundSubviews(bar, bar, 0);
+    LGT_EnsureGlassViewOnBar(bar, insets, cornerRadius, style);
 }
 
 static void LGT_RefreshBarsInView(UIView *view) {
@@ -180,8 +342,11 @@ static void LGT_RefreshBarsInView(UIView *view) {
     } else if ([view isKindOfClass:[UINavigationBar class]]) {
         LGT_ApplyLiquidGlassToNavigationBar((UINavigationBar *)view);
         [view setNeedsLayout];
+    } else if (LGT_ApplyAppBarIfMatched(view)) {
+        [view setNeedsLayout];
     }
     for (UIView *sub in view.subviews) {
+        if (sub.tag == LGTGlassViewTag) continue;
         LGT_RefreshBarsInView(sub);
     }
 }

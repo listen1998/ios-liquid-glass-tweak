@@ -36,6 +36,7 @@ fi
 SOURCES=(
   "${ROOT_DIR}/src/SwizzleHelper.m"
   "${ROOT_DIR}/src/GlassNavBar.m"
+  "${ROOT_DIR}/src/AppBarHooks.m"
   "${ROOT_DIR}/src/DebugOverlay.m"
   "${ROOT_DIR}/src/Tweak.m"
 )

@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import "SwizzleHelper.h"
 #import "GlassNavBar.h"
+#import "AppBarHooks.h"
 #import "DebugOverlay.h"
 
 static void (*orig_tabBar_layoutSubviews)(UITabBar *, SEL) = NULL;
@@ -40,6 +41,8 @@ static void LiquidGlassTweakInit(void) {
                                       &origNav)) {
             orig_navBar_layoutSubviews = (void (*)(UINavigationBar *, SEL))origNav;
         }
+
+        LGT_InstallAppBarHooks();
 
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidFinishLaunchingNotification

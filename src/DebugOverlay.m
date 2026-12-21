@@ -1,5 +1,6 @@
 #import "DebugOverlay.h"
 #import "GlassNavBar.h"
+#import "AppBarHooks.h"
 #import <objc/runtime.h>
 
 static const void *kLGTGestureInstalledKey = &kLGTGestureInstalledKey;
@@ -126,6 +127,26 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
         (void)action;
         [defaults setBool:!interactive forKey:LGTConfigInteractiveKey];
         LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"导出目标栏子视图树 (用于精调)"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        NSString *report = LGT_DumpTargetBarTrees(window);
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"目标栏子视图树"
+                                                                       message:report
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"复制"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            [UIPasteboard generalPasteboard].string = report;
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
+                                                  style:UIAlertActionStyleCancel
+                                                handler:nil]];
+        [topVC presentViewController:alert animated:YES completion:nil];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"扫描疑似导航栏/底栏类名"

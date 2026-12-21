@@ -1,0 +1,264 @@
+#import "AppBarHooks.h"
+#import "GlassNavBar.h"
+#import "SwizzleHelper.h"
+#import <objc/runtime.h>
+
+typedef NS_ENUM(NSUInteger, LGTCustomBarID) {
+    LGTCustomBarCommonPageTopBar = 0,
+    LGTCustomBarQKCloudHMTopBarCard,
+    LGTCustomBarQKCloudHMCustomSearchBar,
+    LGTCustomBarQKCloudHomeBottomBar,
+    LGTCustomBarQKMutilWindowControlBar,
+    LGTCustomBarCount,
+};
+
+typedef struct {
+    const char *className;
+    LGTGlassBarStyle style;
+    BOOL isBottomBar;
+    BOOL isSearchBar;
+} LGTCustomBarSpec;
+
+static const LGTCustomBarSpec kBarSpecs[LGTCustomBarCount] = {
+    [LGTCustomBarCommonPageTopBar] = {
+        .className   = "CommonPageTopBar",       // y=54 h=60 w=402
+        .style       = LGTGlassBarStylePill,
+        .isBottomBar = NO,
+        .isSearchBar = NO,
+    },
+    [LGTCustomBarQKCloudHMTopBarCard] = {
+        .className   = "QKCloudHMTopBarCard",    // y=0 h=122 w=402
+        .style       = LGTGlassBarStyleTopSheet,
+        .isBottomBar = NO,
+        .isSearchBar = NO,
+    },
+    [LGTCustomBarQKCloudHMCustomSearchBar] = {
+        .className   = "QKCloudHMCustomSearchBar", // h=40 w=378
+        .style       = LGTGlassBarStylePill,
+        .isBottomBar = NO,
+        .isSearchBar = YES,
+    },
+    [LGTCustomBarQKCloudHomeBottomBar] = {
+        .className   = "QKCloudHomeBottomBar",   // y=776 h=98 w=402
+        .style       = LGTGlassBarStylePill,
+        .isBottomBar = YES,
+        .isSearchBar = NO,
+    },
+    [LGTCustomBarQKMutilWindowControlBar] = {
+        .className   = "QKMutilWindowControlBar", // y=755 h=119 w=402
+        .style       = LGTGlassBarStyleRoundedRect,
+        .isBottomBar = YES,
+        .isSearchBar = NO,
+    },
+};
+
+static void (*gOrigLayoutIMPs[LGTCustomBarCount])(UIView *, SEL) = {0};
+static Class gResolvedClasses[LGTCustomBarCount] = {0};
+
+static BOOL LGT_IsViewVisible(UIView *v) {
+    return v && !v.hidden && v.alpha > 0.01 &&
+           v.bounds.size.width > 1.0 && v.bounds.size.height > 1.0;
+}
+
+static BOOL LGT_MatchBarID(UIView *view, LGTCustomBarID *outID) {
+    if (!view) return NO;
+    for (NSUInteger i = 0; i < LGTCustomBarCount; i++) {
+        Class cls = gResolvedClasses[i];
+        if (!cls) {
+            cls = NSClassFromString([NSString stringWithUTF8String:kBarSpecs[i].className]);
+            if (cls) gResolvedClasses[i] = cls;
+        }
+        if (cls && [view isKindOfClass:cls]) {
+            if (outID) *outID = (LGTCustomBarID)i;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL LGT_HasVisibleTargetBarDescendant(UIView *root, LGTCustomBarID excludeID) {
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithArray:root.subviews];
+    NSUInteger checked = 0;
+    while (queue.count > 0 && checked < 120) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        checked++;
+
+        if (!LGT_IsViewVisible(v)) continue;
+        LGTCustomBarID childID = LGTCustomBarCount;
+        if (LGT_MatchBarID(v, &childID) && childID != excludeID) {
+            return YES;
+        }
+        [queue addObjectsFromArray:v.subviews];
+    }
+    return NO;
+}
+
+static void LGT_ApplyForSpec(UIView *bar, LGTCustomBarID barID) {
+    if (!bar || barID >= LGTCustomBarCount) return;
+
+    // 若外层容器（如 QKMutilWindowControlBar）内部已嵌套了另一条可见的目标栏，跳过外层避免双层叠玻璃
+    if (barID == LGTCustomBarQKMutilWindowControlBar || barID == LGTCustomBarQKCloudHMTopBarCard) {
+        if (LGT_HasVisibleTargetBarDescendant(bar, barID)) {
+            LGT_RemoveLiquidGlassFromView(bar);
+            return;
+        }
+    }
+
+    const LGTCustomBarSpec spec = kBarSpecs[barID];
+    CGFloat safeBottom = bar.safeAreaInsets.bottom;
+    if (safeBottom <= 0 && bar.window) {
+        safeBottom = bar.window.safeAreaInsets.bottom;
+    }
+
+    UIEdgeInsets insets = UIEdgeInsetsZero;
+    CGFloat cornerRadius = 24.0;
+
+    if (spec.isSearchBar) {
+        insets = UIEdgeInsetsZero;
+        cornerRadius = bar.bounds.size.height * 0.5;
+    } else if (barID == LGTCustomBarCommonPageTopBar) {
+        insets = UIEdgeInsetsMake(4.0, 12.0, 4.0, 12.0);
+        cornerRadius = 26.0;
+    } else if (barID == LGTCustomBarQKCloudHMTopBarCard) {
+        insets = UIEdgeInsetsZero;
+        cornerRadius = 26.0;
+    } else if (barID == LGTCustomBarQKCloudHomeBottomBar) {
+        CGFloat bottomInset = MAX(safeBottom - 8.0, 8.0);
+        insets = UIEdgeInsetsMake(6.0, 14.0, bottomInset, 14.0);
+        cornerRadius = 28.0;
+    } else if (barID == LGTCustomBarQKMutilWindowControlBar) {
+        CGFloat bottomInset = MAX(safeBottom - 8.0, 8.0);
+        insets = UIEdgeInsetsMake(8.0, 14.0, bottomInset, 14.0);
+        cornerRadius = 28.0;
+    }
+
+    LGT_ApplyLiquidGlassToCustomBar(bar, insets, cornerRadius, spec.style);
+}
+
+#define DEFINE_BAR_HOOK(ID_ENUM)                                                \
+static void hook_layout_##ID_ENUM(UIView *self, SEL _cmd) {                     \
+    if (gOrigLayoutIMPs[ID_ENUM]) {                                             \
+        gOrigLayoutIMPs[ID_ENUM](self, _cmd);                                   \
+    }                                                                           \
+    LGT_ApplyForSpec(self, ID_ENUM);                                            \
+}
+
+DEFINE_BAR_HOOK(LGTCustomBarCommonPageTopBar)
+DEFINE_BAR_HOOK(LGTCustomBarQKCloudHMTopBarCard)
+DEFINE_BAR_HOOK(LGTCustomBarQKCloudHMCustomSearchBar)
+DEFINE_BAR_HOOK(LGTCustomBarQKCloudHomeBottomBar)
+DEFINE_BAR_HOOK(LGTCustomBarQKMutilWindowControlBar)
+
+static const IMP kHookIMPs[LGTCustomBarCount] = {
+    [LGTCustomBarCommonPageTopBar]        = (IMP)hook_layout_LGTCustomBarCommonPageTopBar,
+    [LGTCustomBarQKCloudHMTopBarCard]     = (IMP)hook_layout_LGTCustomBarQKCloudHMTopBarCard,
+    [LGTCustomBarQKCloudHMCustomSearchBar] = (IMP)hook_layout_LGTCustomBarQKCloudHMCustomSearchBar,
+    [LGTCustomBarQKCloudHomeBottomBar]    = (IMP)hook_layout_LGTCustomBarQKCloudHomeBottomBar,
+    [LGTCustomBarQKMutilWindowControlBar] = (IMP)hook_layout_LGTCustomBarQKMutilWindowControlBar,
+};
+
+void LGT_InstallAppBarHooks(void) {
+    SEL sel = @selector(layoutSubviews);
+    for (NSUInteger i = 0; i < LGTCustomBarCount; i++) {
+        NSString *name = [NSString stringWithUTF8String:kBarSpecs[i].className];
+        Class cls = NSClassFromString(name);
+        if (!cls) continue;
+
+        gResolvedClasses[i] = cls;
+        IMP orig = NULL;
+        if (LGT_SwizzleInstanceMethod(cls, sel, kHookIMPs[i], &orig)) {
+            gOrigLayoutIMPs[i] = (void (*)(UIView *, SEL))orig;
+            NSLog(@"[LiquidGlassTweak] Hooked %@", name);
+        }
+    }
+}
+
+BOOL LGT_ApplyAppBarIfMatched(UIView *view) {
+    LGTCustomBarID barID = LGTCustomBarCount;
+    if (LGT_MatchBarID(view, &barID)) {
+        LGT_ApplyForSpec(view, barID);
+        return YES;
+    }
+    return NO;
+}
+
+static NSString *LGT_DescribeColor(UIColor *color) {
+    if (!color) return @"nil";
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([color getRed:&r green:&g blue:&b alpha:&a]) {
+        if (a <= 0.001) return @"clear";
+        return [NSString stringWithFormat:@"#%02X%02X%02X(%.2f)",
+                (int)(r * 255.0 + 0.5), (int)(g * 255.0 + 0.5), (int)(b * 255.0 + 0.5), a];
+    }
+    return [color description];
+}
+
+static void LGT_AppendViewTree(UIView *view,
+                               UIView *root,
+                               NSUInteger depth,
+                               NSUInteger maxDepth,
+                               NSMutableArray<NSString *> *outLines) {
+    if (!view || outLines.count >= 90) return;
+
+    NSMutableString *indent = [NSMutableString string];
+    for (NSUInteger i = 0; i < depth; i++) [indent appendString:@"  "];
+
+    CGRect f = [view convertRect:view.bounds toView:root];
+    NSString *clsName = NSStringFromClass([view class]);
+    NSString *extra = @"";
+    if ([view isKindOfClass:[UIVisualEffectView class]]) {
+        UIVisualEffect *eff = ((UIVisualEffectView *)view).effect;
+        extra = [NSString stringWithFormat:@" eff=%@", eff ? NSStringFromClass([eff class]) : @"nil"];
+    } else if ([view isKindOfClass:[UIImageView class]]) {
+        extra = ((UIImageView *)view).image ? @" img=Y" : @" img=N";
+    } else if ([view isKindOfClass:[UIButton class]] || [view isKindOfClass:[UIControl class]]) {
+        extra = @" ctrl";
+    }
+
+    NSString *tag = (view.tag == LGTGlassViewTag) ? @" [LGT_GLASS]" : @"";
+    [outLines addObject:[NSString stringWithFormat:@"%@%@%@ (y=%.0f h=%.0f w=%.0f) bg=%@ a=%.2f%s%@ sub=%lu",
+                         indent,
+                         clsName,
+                         tag,
+                         f.origin.y, f.size.height, f.size.width,
+                         LGT_DescribeColor(view.backgroundColor),
+                         view.alpha,
+                         view.hidden ? " HID" : "",
+                         extra,
+                         (unsigned long)view.subviews.count]];
+
+    if (depth >= maxDepth) return;
+    for (UIView *sub in view.subviews) {
+        LGT_AppendViewTree(sub, root, depth + 1, maxDepth, outLines);
+    }
+}
+
+NSString *LGT_DumpTargetBarTrees(UIView *root) {
+    if (!root) return @"root window 为空";
+
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    NSUInteger found = 0;
+
+    while (queue.count > 0 && lines.count < 90) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+
+        LGTCustomBarID barID = LGTCustomBarCount;
+        BOOL matched = LGT_MatchBarID(v, &barID) ||
+                       [v isKindOfClass:[UITabBar class]] ||
+                       [v isKindOfClass:[UINavigationBar class]];
+        if (matched) {
+            found++;
+            if (lines.count > 0) [lines addObject:@"---"];
+            LGT_AppendViewTree(v, root, 0, 2, lines);
+        }
+        [queue addObjectsFromArray:v.subviews];
+    }
+
+    if (found == 0) {
+        return @"当前页面未找到已配置的自定义栏或原生 UITabBar/UINavigationBar。";
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
