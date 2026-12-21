@@ -91,21 +91,40 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     BOOL enabled = [([defaults objectForKey:LGTConfigEnabledKey] ?: @YES) boolValue];
+    BOOL customEnabled = [([defaults objectForKey:LGTConfigCustomBarsEnabledKey] ?: @NO) boolValue];
+    BOOL highlight = [([defaults objectForKey:LGTConfigHighlightBarsKey] ?: @NO) boolValue];
     BOOL useClear = [([defaults objectForKey:LGTConfigUseClearStyleKey] ?: @NO) boolValue];
     BOOL interactive = [([defaults objectForKey:LGTConfigInteractiveKey] ?: @YES) boolValue];
     BOOL available = LGT_IsNativeLiquidGlassAvailable();
 
-    NSString *msg = [NSString stringWithFormat:@"UIGlassEffect: %@\n当前状态: %@ | 风格: %@ | 交互: %@",
+    NSString *msg = [NSString stringWithFormat:@"UIGlassEffect: %@\n原生栏: %@ | 自定义栏: %@ | 风格: %@ | 交互: %@",
                      available ? @"可用" : @"不可用(已回退模糊)",
-                     enabled ? @"开启" : @"关闭",
+                     enabled ? @"开" : @"关",
+                     customEnabled ? @"开" : @"关",
                      useClear ? @"clear" : @"regular",
-                     interactive ? @"开启" : @"关闭"];
+                     interactive ? @"开" : @"关"];
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"LiquidGlassTweak 设置"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:(enabled ? @"关闭液态玻璃" : @"开启液态玻璃")
+    [sheet addAction:[UIAlertAction actionWithTitle:(customEnabled ? @"关闭自定义栏实验玻璃 (恢复原状)" : @"开启自定义栏实验玻璃")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        [defaults setBool:!customEnabled forKey:LGTConfigCustomBarsEnabledKey];
+        LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(highlight ? @"关闭目标栏彩色定位框" : @"开启目标栏彩色定位框")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        [defaults setBool:!highlight forKey:LGTConfigHighlightBarsKey];
+        LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(enabled ? @"关闭总开关" : @"开启总开关")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
         (void)action;

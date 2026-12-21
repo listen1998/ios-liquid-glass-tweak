@@ -94,8 +94,31 @@ static BOOL LGT_HasVisibleTargetBarDescendant(UIView *root, LGTCustomBarID exclu
     return NO;
 }
 
+static void LGT_UpdateDebugBorder(UIView *bar, LGTCustomBarID barID) {
+    id val = [[NSUserDefaults standardUserDefaults] objectForKey:LGTConfigHighlightBarsKey];
+    BOOL highlight = val ? [val boolValue] : NO;
+    if (!highlight) {
+        if (bar.tag == LGTGlassViewTag) return;
+        bar.layer.borderWidth = 0.0;
+        bar.layer.borderColor = nil;
+        return;
+    }
+
+    UIColor *colors[LGTCustomBarCount] = {
+        [LGTCustomBarCommonPageTopBar]        = [UIColor systemRedColor],
+        [LGTCustomBarQKCloudHMTopBarCard]     = [UIColor systemBlueColor],
+        [LGTCustomBarQKCloudHMCustomSearchBar] = [UIColor systemYellowColor],
+        [LGTCustomBarQKCloudHomeBottomBar]    = [UIColor systemGreenColor],
+        [LGTCustomBarQKMutilWindowControlBar] = [UIColor systemPurpleColor],
+    };
+    bar.layer.borderColor = colors[barID].CGColor;
+    bar.layer.borderWidth = 2.0;
+}
+
 static void LGT_ApplyForSpec(UIView *bar, LGTCustomBarID barID) {
     if (!bar || barID >= LGTCustomBarCount) return;
+
+    LGT_UpdateDebugBorder(bar, barID);
 
     // 若外层容器（如 QKMutilWindowControlBar）内部已嵌套了另一条可见的目标栏，跳过外层避免双层叠玻璃
     if (barID == LGTCustomBarQKMutilWindowControlBar || barID == LGTCustomBarQKCloudHMTopBarCard) {
@@ -183,6 +206,11 @@ BOOL LGT_ApplyAppBarIfMatched(UIView *view) {
     return NO;
 }
 
+static NSString *LGT_DescribeCGColor(CGColorRef cgColor) {
+    if (!cgColor) return @"nil";
+    return [NSString stringWithFormat:@"%@", [UIColor colorWithCGColor:cgColor]];
+}
+
 static NSString *LGT_DescribeColor(UIColor *color) {
     if (!color) return @"nil";
     CGFloat r = 0, g = 0, b = 0, a = 0;
@@ -199,7 +227,7 @@ static void LGT_AppendViewTree(UIView *view,
                                NSUInteger depth,
                                NSUInteger maxDepth,
                                NSMutableArray<NSString *> *outLines) {
-    if (!view || outLines.count >= 90) return;
+    if (!view || outLines.count >= 120) return;
 
     NSMutableString *indent = [NSMutableString string];
     for (NSUInteger i = 0; i < depth; i++) [indent appendString:@"  "];
@@ -216,17 +244,29 @@ static void LGT_AppendViewTree(UIView *view,
         extra = @" ctrl";
     }
 
+    NSString *layerBg = (view.layer.backgroundColor && !view.backgroundColor)
+        ? [NSString stringWithFormat:@" lbg=%@", LGT_DescribeCGColor(view.layer.backgroundColor)]
+        : @"";
+    NSString *superName = (depth == 0 && view.superview)
+        ? [NSString stringWithFormat:@" super=%@", NSStringFromClass([view.superview class])]
+        : @"";
     NSString *tag = (view.tag == LGTGlassViewTag) ? @" [LGT_GLASS]" : @"";
-    [outLines addObject:[NSString stringWithFormat:@"%@%@%@ (y=%.0f h=%.0f w=%.0f) bg=%@ a=%.2f%s%@ sub=%lu",
+
+    [outLines addObject:[NSString stringWithFormat:@"%@%@%@%@ (y=%.0f h=%.0f w=%.0f) bg=%@%@ opq=%d clip=%d a=%.2f%s%@ sub=%lu lyr=%lu",
                          indent,
                          clsName,
                          tag,
+                         superName,
                          f.origin.y, f.size.height, f.size.width,
                          LGT_DescribeColor(view.backgroundColor),
+                         layerBg,
+                         view.opaque ? 1 : 0,
+                         view.clipsToBounds ? 1 : 0,
                          view.alpha,
                          view.hidden ? " HID" : "",
                          extra,
-                         (unsigned long)view.subviews.count]];
+                         (unsigned long)view.subviews.count,
+                         (unsigned long)view.layer.sublayers.count]];
 
     if (depth >= maxDepth) return;
     for (UIView *sub in view.subviews) {
@@ -241,7 +281,7 @@ NSString *LGT_DumpTargetBarTrees(UIView *root) {
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
     NSUInteger found = 0;
 
-    while (queue.count > 0 && lines.count < 90) {
+    while (queue.count > 0 && lines.count < 120) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
 
@@ -252,7 +292,7 @@ NSString *LGT_DumpTargetBarTrees(UIView *root) {
         if (matched) {
             found++;
             if (lines.count > 0) [lines addObject:@"---"];
-            LGT_AppendViewTree(v, root, 0, 2, lines);
+            LGT_AppendViewTree(v, root, 0, 3, lines);
         }
         [queue addObjectsFromArray:v.subviews];
     }

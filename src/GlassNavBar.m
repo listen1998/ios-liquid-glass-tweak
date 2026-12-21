@@ -3,10 +3,12 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-NSString * const LGTConfigEnabledKey       = @"com.lgt.enabled";
-NSString * const LGTConfigUseClearStyleKey = @"com.lgt.useClearStyle";
-NSString * const LGTConfigInteractiveKey   = @"com.lgt.interactive";
-NSString * const LGTConfigShowBadgeKey     = @"com.lgt.showBadge";
+NSString * const LGTConfigEnabledKey           = @"com.lgt.enabled";
+NSString * const LGTConfigCustomBarsEnabledKey = @"com.lgt.customBarsEnabled";
+NSString * const LGTConfigHighlightBarsKey     = @"com.lgt.highlightBars";
+NSString * const LGTConfigUseClearStyleKey     = @"com.lgt.useClearStyle";
+NSString * const LGTConfigInteractiveKey       = @"com.lgt.interactive";
+NSString * const LGTConfigShowBadgeKey         = @"com.lgt.showBadge";
 
 static const void *kLGTGlassViewKey = &kLGTGlassViewKey;
 static const void *kLGTAppliedStyleKey = &kLGTAppliedStyleKey;
@@ -74,6 +76,8 @@ static void LGT_SaveOriginalState(UIView *hostBar, UIView *target) {
     if ([saved objectForKey:target]) return;
     [saved setObject:@{
         @"bg": target.backgroundColor ?: (id)[NSNull null],
+        @"opaque": @(target.opaque),
+        @"clips": @(target.clipsToBounds),
         @"alpha": @(target.alpha),
         @"hidden": @(target.hidden),
     } forKey:target];
@@ -88,6 +92,8 @@ static void LGT_RestoreOriginalStates(UIView *hostBar) {
         if (!entry) continue;
         id bg = entry[@"bg"];
         v.backgroundColor = (bg == [NSNull null]) ? nil : (UIColor *)bg;
+        v.opaque = [entry[@"opaque"] boolValue];
+        v.clipsToBounds = [entry[@"clips"] boolValue];
         v.alpha = [entry[@"alpha"] doubleValue];
         v.hidden = [entry[@"hidden"] boolValue];
     }
@@ -101,6 +107,12 @@ static BOOL LGT_IsNonClearColor(UIColor *color) {
         return a > 0.01;
     }
     return CGColorGetAlpha(color.CGColor) > 0.01;
+}
+
+static void LGT_MakeTransparent(UIView *hostBar, UIView *target) {
+    LGT_SaveOriginalState(hostBar, target);
+    target.opaque = NO;
+    target.backgroundColor = [UIColor clearColor];
 }
 
 static BOOL LGT_HasInteractiveDescendant(UIView *view) {
@@ -168,10 +180,9 @@ static void LGT_NeutralizeBackgroundSubviews(UIView *bar, UIView *container, NSU
             continue;
         }
 
-        // 4. 清空大面积容器自身的实色背景，并向下探测一层（仅非交互背景容器）
-        if (LGT_IsNonClearColor(sub.backgroundColor)) {
-            LGT_SaveOriginalState(bar, sub);
-            sub.backgroundColor = [UIColor clearColor];
+        // 4. 清空大面积容器自身的实色背景（必须同时设 opaque=NO，否则 Core Animation 会渲染成死黑）
+        if (LGT_IsNonClearColor(sub.backgroundColor) || sub.opaque) {
+            LGT_MakeTransparent(bar, sub);
         }
         if (sub.subviews.count > 0 && sub.subviews.count <= 4 && !LGT_HasInteractiveDescendant(sub)) {
             LGT_NeutralizeBackgroundSubviews(bar, sub, depth + 1);
@@ -223,6 +234,8 @@ static void LGT_EnsureGlassViewOnBar(UIView *bar,
     if (!glassView) {
         glassView = [[UIVisualEffectView alloc] initWithEffect:LGT_CreateGlassEffect(useClear, interactive)];
         glassView.tag = LGTGlassViewTag;
+        glassView.opaque = NO;
+        glassView.backgroundColor = [UIColor clearColor];
         glassView.userInteractionEnabled = NO;
         glassView.clipsToBounds = YES;
         glassView.layer.cornerCurve = kCACornerCurveContinuous;
@@ -269,8 +282,7 @@ void LGT_ApplyLiquidGlassToTabBar(UITabBar *tabBar) {
         return;
     }
 
-    LGT_SaveOriginalState(tabBar, tabBar);
-    tabBar.backgroundColor = [UIColor clearColor];
+    LGT_MakeTransparent(tabBar, tabBar);
     tabBar.backgroundImage = [[UIImage alloc] init];
     tabBar.shadowImage = [[UIImage alloc] init];
     tabBar.clipsToBounds = NO;
@@ -295,8 +307,7 @@ void LGT_ApplyLiquidGlassToNavigationBar(UINavigationBar *navBar) {
         return;
     }
 
-    LGT_SaveOriginalState(navBar, navBar);
-    navBar.backgroundColor = [UIColor clearColor];
+    LGT_MakeTransparent(navBar, navBar);
     [navBar setBackgroundImage:[[UIImage alloc] init] forBarMetrics:UIBarMetricsDefault];
     navBar.shadowImage = [[UIImage alloc] init];
     navBar.clipsToBounds = NO;
@@ -320,15 +331,17 @@ void LGT_ApplyLiquidGlassToCustomBar(UIView *bar,
                                      LGTGlassBarStyle style) {
     if (!bar) return;
 
-    if (!LGT_BoolConfig(LGTConfigEnabledKey, YES)) {
+    BOOL customEnabled = LGT_BoolConfig(LGTConfigEnabledKey, YES) &&
+                         LGT_BoolConfig(LGTConfigCustomBarsEnabledKey, NO);
+    if (!customEnabled) {
         LGT_RemoveLiquidGlassFromView(bar);
         return;
     }
 
-    if (LGT_IsNonClearColor(bar.backgroundColor)) {
-        LGT_SaveOriginalState(bar, bar);
-        bar.backgroundColor = [UIColor clearColor];
+    if (LGT_IsNonClearColor(bar.backgroundColor) || bar.opaque) {
+        LGT_MakeTransparent(bar, bar);
     }
+    LGT_SaveOriginalState(bar, bar);
     bar.clipsToBounds = NO;
 
     LGT_NeutralizeBackgroundSubviews(bar, bar, 0);
