@@ -440,6 +440,69 @@ static void LGT_UpdateContentExtensionForBar(UIView *bar, BOOL extend) {
             contentSib.frame = f;
         }
 
+        // 2b. 若 contentSib 本身已是全屏（例如切换 tab 后的容器），继续检查内部 1~2 层贴顶铺满宽但停在 barY 的原生子视图
+        NSMutableArray<UIView *> *nestedQueue = [NSMutableArray array];
+        for (UIView *sub in contentSib.subviews) {
+            if (!sub.hidden && sub.alpha > 0.01) [nestedQueue addObject:sub];
+        }
+        NSUInteger inspected = 0;
+        while (nestedQueue.count > 0 && inspected < 12) {
+            UIView *nv = nestedQueue.firstObject;
+            [nestedQueue removeObjectAtIndex:0];
+            inspected++;
+
+            CGRect nfInParent = [nv convertRect:nv.bounds toView:parent];
+            if (nfInParent.size.width < parentW * 0.9 || nfInParent.origin.y > 4.0) continue;
+            CGFloat maxY = CGRectGetMaxY(nfInParent);
+            if (maxY >= barY - 8.0 && maxY < parentH - 8.0) {
+                UIView *nvSuper = nv.superview;
+                if (nvSuper) {
+                    if (![savedSibs objectForKey:nv]) {
+                        [savedSibs setObject:[NSValue valueWithCGRect:nv.frame] forKey:nv];
+                    }
+                    if (!nv.translatesAutoresizingMaskIntoConstraints) {
+                        for (NSLayoutConstraint *c in [nvSuper.constraints copy]) {
+                            if (!LGT_ConstraintIsRelevantBottomLimit(c, nv, bar, nvSuper)) continue;
+                            id other = (c.firstItem == nv) ? c.secondItem : c.firstItem;
+                            NSLayoutAttribute otherAttr = (c.firstItem == nv) ? c.secondAttribute : c.firstAttribute;
+                            if (other == nvSuper && otherAttr == NSLayoutAttributeBottom) {
+                                [savedConstraints addObject:@{
+                                    @"orig": c,
+                                    @"active": @(c.active),
+                                    @"constant": @(c.constant),
+                                }];
+                                c.constant = 0.0;
+                                changedLayout = YES;
+                            } else {
+                                NSLayoutConstraint *replacement = [nv.bottomAnchor constraintEqualToAnchor:nvSuper.bottomAnchor];
+                                replacement.priority = c.priority;
+                                [savedConstraints addObject:@{
+                                    @"orig": c,
+                                    @"active": @(c.active),
+                                    @"constant": @(c.constant),
+                                    @"added": replacement,
+                                }];
+                                c.active = NO;
+                                replacement.active = YES;
+                                changedLayout = YES;
+                            }
+                        }
+                    }
+                    CGFloat targetH = nvSuper.bounds.size.height - nv.frame.origin.y;
+                    if (targetH > nv.frame.size.height + 1.0) {
+                        CGRect nf = nv.frame;
+                        nf.size.height = targetH;
+                        nv.frame = nf;
+                    }
+                }
+            }
+            if (maxY >= barY - 8.0) {
+                for (UIView *sub2 in nv.subviews) {
+                    if (!sub2.hidden && sub2.alpha > 0.01) [nestedQueue addObject:sub2];
+                }
+            }
+        }
+
         // 3. 适度补足滚动视图底部 inset，防止最底行被悬浮胶囊遮住
         LGT_AdjustScrollViewsInside(bar, contentSib, barH, 0);
     }
@@ -519,59 +582,52 @@ static BOOL LGT_HasVisibleTipsBadge(UIView *view) {
     return NO;
 }
 
-static UIImageView *LGT_FindPrimaryIconImageView(UIView *root) {
-    if (!root) return nil;
-    Class tipsCls = NSClassFromString(@"QKCloudHomeBottomItemTipsView");
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
-    UIImageView *best = nil;
-    CGFloat bestScore = CGFLOAT_MAX;
+static void LGT_CollectVisibleIconImageViews(UIView *view,
+                                             UIView *root,
+                                             Class tipsCls,
+                                             NSMutableArray<UIImageView *> *outViews) {
+    if (!view) return;
+    if (tipsCls && [view isKindOfClass:tipsCls]) return;
+    if (view != root && view.hidden) return;
+    if (view != root && view.alpha <= 0.05) return;
 
-    while (queue.count > 0) {
-        UIView *v = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-
-        if (tipsCls && [v isKindOfClass:tipsCls]) continue;
-        // 注意：父级 UIStackView 被本插件隐藏（hidden=YES, alpha=0），所以这里不要跳过顶层根，只跳过宿主内部显式隐藏的小图标
-        if (v != root && [v isKindOfClass:[UIImageView class]]) {
-            UIImageView *iv = (UIImageView *)v;
-            if (!iv.hidden && iv.alpha > 0.05 && iv.image != nil) {
-                CGFloat maxDim = MAX(iv.bounds.size.width, iv.bounds.size.height);
-                if (maxDim < 1.0) maxDim = MAX(iv.image.size.width, iv.image.size.height);
-                if (maxDim >= 12.0 && maxDim <= 48.0) {
-                    CGFloat score = fabs(maxDim - 24.0);
-                    if (score < bestScore) {
-                        bestScore = score;
-                        best = iv;
-                    }
-                }
+    if (view != root && [view isKindOfClass:[UIImageView class]]) {
+        UIImageView *iv = (UIImageView *)view;
+        if (iv.image != nil) {
+            CGFloat maxDim = MAX(iv.bounds.size.width, iv.bounds.size.height);
+            if (maxDim < 1.0) maxDim = MAX(iv.image.size.width, iv.image.size.height);
+            if (maxDim >= 6.0 && maxDim <= 56.0) {
+                [outViews addObject:iv];
             }
-            continue;
         }
-        if (v != root && v.hidden) continue;
-        [queue addObjectsFromArray:v.subviews];
+        return;
     }
-    return best;
+
+    for (UIView *sub in view.subviews) {
+        LGT_CollectVisibleIconImageViews(sub, root, tipsCls, outViews);
+    }
 }
 
 static BOOL LGT_IsImageMostlyMonochrome(UIImage *image) {
     CGImageRef cgImg = image.CGImage;
     if (!cgImg) return YES;
 
-    const size_t dim = 12;
-    uint8_t pixels[dim * dim * 4];
+    enum { kLGTMonoSampleDim = 12 };
+    uint8_t pixels[kLGTMonoSampleDim * kLGTMonoSampleDim * 4];
     memset(pixels, 0, sizeof(pixels));
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(pixels, dim, dim, 8, dim * 4, colorSpace,
+    CGContextRef ctx = CGBitmapContextCreate(pixels, kLGTMonoSampleDim, kLGTMonoSampleDim, 8,
+                                             kLGTMonoSampleDim * 4, colorSpace,
                                              (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big));
     CGColorSpaceRelease(colorSpace);
     if (!ctx) return NO;
 
-    CGContextDrawImage(ctx, CGRectMake(0, 0, dim, dim), cgImg);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, kLGTMonoSampleDim, kLGTMonoSampleDim), cgImg);
     CGContextRelease(ctx);
 
     NSUInteger visible = 0;
     NSUInteger colorful = 0;
-    for (size_t i = 0; i < dim * dim; i++) {
+    for (size_t i = 0; i < kLGTMonoSampleDim * kLGTMonoSampleDim; i++) {
         uint8_t r = pixels[i * 4 + 0];
         uint8_t g = pixels[i * 4 + 1];
         uint8_t b = pixels[i * 4 + 2];
@@ -586,18 +642,108 @@ static BOOL LGT_IsImageMostlyMonochrome(UIImage *image) {
     return ((CGFloat)colorful / (CGFloat)visible) < 0.18;
 }
 
+static BOOL LGT_ImageViewLooksLikeClippedAvatar(UIImageView *iv) {
+    if (!iv || !iv.image) return NO;
+    BOOL clips = (iv.clipsToBounds || iv.layer.masksToBounds);
+    if (!clips) return NO;
+    if (iv.layer.cornerRadius >= 4.0) return YES;
+    CGFloat w = iv.bounds.size.width;
+    CGFloat h = iv.bounds.size.height;
+    BOOL squareish = (w > 10.0 && h > 10.0 && fabs(w - h) <= 2.0);
+    BOOL photoSized = (iv.image.size.width >= 36.0 || iv.image.size.height >= 36.0);
+    return squareish && photoSized;
+}
+
+static CGRect LGT_RectForImageContentMode(CGSize srcSize, CGRect destRect, UIViewContentMode mode) {
+    if (srcSize.width <= 0.1 || srcSize.height <= 0.1) return destRect;
+    if (mode == UIViewContentModeScaleAspectFill) {
+        CGFloat scale = MAX(destRect.size.width / srcSize.width, destRect.size.height / srcSize.height);
+        CGSize drawSize = CGSizeMake(srcSize.width * scale, srcSize.height * scale);
+        return CGRectMake(CGRectGetMidX(destRect) - drawSize.width * 0.5,
+                          CGRectGetMidY(destRect) - drawSize.height * 0.5,
+                          drawSize.width,
+                          drawSize.height);
+    }
+    CGFloat scale = MIN(destRect.size.width / srcSize.width, destRect.size.height / srcSize.height);
+    CGSize drawSize = CGSizeMake(srcSize.width * scale, srcSize.height * scale);
+    return CGRectMake(CGRectGetMidX(destRect) - drawSize.width * 0.5,
+                      CGRectGetMidY(destRect) - drawSize.height * 0.5,
+                      drawSize.width,
+                      drawSize.height);
+}
+
+static UIImage *LGT_RenderCompositeTabIcon(UIView *itemView, NSArray<UIImageView *> *iconViews) {
+    if (iconViews.count == 0) return nil;
+
+    CGRect unionRect = CGRectNull;
+    NSMutableArray<NSValue *> *frames = [NSMutableArray arrayWithCapacity:iconViews.count];
+    for (UIImageView *iv in iconViews) {
+        CGRect r = [iv convertRect:iv.bounds toView:itemView];
+        if (r.size.width < 1.0 || r.size.height < 1.0) {
+            r = CGRectMake(0, 0, iv.image.size.width, iv.image.size.height);
+        }
+        [frames addObject:[NSValue valueWithCGRect:r]];
+        unionRect = CGRectIsNull(unionRect) ? r : CGRectUnion(unionRect, r);
+    }
+
+    CGFloat maxSide = MAX(unionRect.size.width, unionRect.size.height);
+    if (maxSide <= 0.1) return nil;
+
+    const CGFloat canvasSide = 26.0;
+    const CGFloat drawSpan = 25.0;
+    CGFloat scale = drawSpan / maxSide;
+    CGFloat centerX = CGRectGetMidX(unionRect);
+    CGFloat centerY = CGRectGetMidY(unionRect);
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.opaque = NO;
+    fmt.scale = 0.0;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(canvasSide, canvasSide)
+                                                                               format:fmt];
+    UIImage *rendered = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
+        CGContextRef cgCtx = ctx.CGContext;
+        for (NSUInteger i = 0; i < iconViews.count; i++) {
+            UIImageView *iv = iconViews[i];
+            CGRect srcRect = [frames[i] CGRectValue];
+            CGRect dstRect = CGRectMake(canvasSide * 0.5 + (srcRect.origin.x - centerX) * scale,
+                                        canvasSide * 0.5 + (srcRect.origin.y - centerY) * scale,
+                                        srcRect.size.width * scale,
+                                        srcRect.size.height * scale);
+
+            CGContextSaveGState(cgCtx);
+            BOOL clips = (iv.clipsToBounds || iv.layer.masksToBounds);
+            if (clips) {
+                CGFloat r = iv.layer.cornerRadius * scale;
+                CGFloat maxR = MIN(dstRect.size.width, dstRect.size.height) * 0.5;
+                if (r <= 0.5 && LGT_ImageViewLooksLikeClippedAvatar(iv)) {
+                    r = maxR;
+                }
+                if (r > 0.5) {
+                    [[UIBezierPath bezierPathWithRoundedRect:dstRect cornerRadius:MIN(r, maxR)] addClip];
+                } else {
+                    CGContextClipToRect(cgCtx, dstRect);
+                }
+            } else if (iv.contentMode == UIViewContentModeScaleAspectFill) {
+                CGContextClipToRect(cgCtx, dstRect);
+            }
+
+            CGRect imgDrawRect = LGT_RectForImageContentMode(iv.image.size, dstRect, iv.contentMode);
+            [iv.image drawInRect:imgDrawRect];
+            CGContextRestoreGState(cgCtx);
+        }
+    }];
+
+    return [rendered imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
 static UIImage *LGT_NormalizeTabIcon(UIImage *source, BOOL forceTemplate) {
     if (!source) return nil;
     CGSize target = CGSizeMake(24.0, 24.0);
     CGSize srcSize = source.size;
     if (srcSize.width <= 0.1 || srcSize.height <= 0.1) return nil;
 
-    CGFloat scale = MIN(target.width / srcSize.width, target.height / srcSize.height);
-    CGSize drawSize = CGSizeMake(srcSize.width * scale, srcSize.height * scale);
-    CGRect drawRect = CGRectMake((target.width - drawSize.width) * 0.5,
-                                 (target.height - drawSize.height) * 0.5,
-                                 drawSize.width,
-                                 drawSize.height);
+    CGRect drawRect = LGT_RectForImageContentMode(srcSize, CGRectMake(0, 0, target.width, target.height),
+                                                  UIViewContentModeScaleAspectFit);
 
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.opaque = NO;
@@ -611,6 +757,19 @@ static UIImage *LGT_NormalizeTabIcon(UIImage *source, BOOL forceTemplate) {
                        source.renderingMode == UIImageRenderingModeAlwaysTemplate ||
                        LGT_IsImageMostlyMonochrome(source);
     return [rendered imageWithRenderingMode:(useTemplate ? UIImageRenderingModeAlwaysTemplate : UIImageRenderingModeAlwaysOriginal)];
+}
+
+static NSString *LGT_SignatureForIconViews(NSArray<UIImageView *> *iconViews) {
+    NSMutableString *sig = [NSMutableString string];
+    for (UIImageView *iv in iconViews) {
+        [sig appendFormat:@"%p|%.1f|%.1f|%d|%.1f;",
+         (__bridge const void *)iv.image,
+         iv.bounds.size.width,
+         iv.bounds.size.height,
+         (iv.clipsToBounds || iv.layer.masksToBounds) ? 1 : 0,
+         iv.layer.cornerRadius];
+    }
+    return sig;
 }
 
 static void LGT_UpdateCachedIconsForTab(UIView *hostBar,
@@ -630,17 +789,43 @@ static void LGT_UpdateCachedIconsForTab(UIView *hostBar,
         cache[@(index)] = entry;
     }
 
-    UIImageView *iv = LGT_FindPrimaryIconImageView(itemView);
-    if (iv && iv.image) {
-        BOOL templateHint = (iv.image.renderingMode == UIImageRenderingModeAlwaysTemplate);
-        UIImage *raw = iv.image;
-        NSString *rawKey = isSelected ? @"rawSelected" : @"rawNormal";
-        NSString *normKey = isSelected ? @"normSelected" : @"normNormal";
-        if (entry[rawKey] != raw) {
-            UIImage *norm = LGT_NormalizeTabIcon(raw, templateHint);
-            if (norm) {
-                entry[rawKey] = raw;
-                entry[normKey] = norm;
+    Class tipsCls = NSClassFromString(@"QKCloudHomeBottomItemTipsView");
+    NSMutableArray<UIImageView *> *iconViews = [NSMutableArray array];
+    LGT_CollectVisibleIconImageViews(itemView, itemView, tipsCls, iconViews);
+
+    if (iconViews.count > 0) {
+        BOOL hasAvatar = NO;
+        for (UIImageView *iv in iconViews) {
+            if (LGT_ImageViewLooksLikeClippedAvatar(iv)) {
+                hasAvatar = YES;
+                break;
+            }
+        }
+        BOOL useComposite = (iconViews.count > 1) || hasAvatar;
+
+        if (useComposite) {
+            NSString *sig = LGT_SignatureForIconViews(iconViews);
+            NSString *sigKey = isSelected ? @"compSigSelected" : @"compSigNormal";
+            if (![entry[sigKey] isEqualToString:sig]) {
+                UIImage *comp = LGT_RenderCompositeTabIcon(itemView, iconViews);
+                if (comp) {
+                    entry[sigKey] = sig;
+                    entry[@"normNormal"] = comp;
+                    entry[@"normSelected"] = comp;
+                }
+            }
+        } else {
+            UIImageView *iv = iconViews.firstObject;
+            BOOL templateHint = (iv.image.renderingMode == UIImageRenderingModeAlwaysTemplate);
+            UIImage *raw = iv.image;
+            NSString *rawKey = isSelected ? @"rawSelected" : @"rawNormal";
+            NSString *normKey = isSelected ? @"normSelected" : @"normNormal";
+            if (entry[rawKey] != raw) {
+                UIImage *norm = LGT_NormalizeTabIcon(raw, templateHint);
+                if (norm) {
+                    entry[rawKey] = raw;
+                    entry[normKey] = norm;
+                }
             }
         }
     }
@@ -668,13 +853,16 @@ static UIImage *LGT_SymbolForTabTitle(NSString *title, NSUInteger index, BOOL se
 static void LGT_SchedulePostTapSync(UIView *hostBar) {
     if (!hostBar) return;
     __weak UIView *weakBar = hostBar;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        UIView *b = weakBar;
-        if (b) {
-            LGT_ApplyLiquidGlassToQKBottomBar(b);
-        }
-    });
+    const double delays[2] = { 0.15, 0.45 };
+    for (int i = 0; i < 2; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIView *b = weakBar;
+            if (b) {
+                LGT_ApplyLiquidGlassToQKBottomBar(b);
+            }
+        });
+    }
 }
 
 @interface LGTNativeTabBarDelegate : NSObject <UITabBarDelegate>

@@ -252,7 +252,9 @@ static void LGT_AppendViewTree(UIView *view,
         if (txt.length > 0) extra = [NSString stringWithFormat:@" txt=\"%@\"", txt];
     } else if ([view isKindOfClass:[UIImageView class]]) {
         UIImage *img = ((UIImageView *)view).image;
-        extra = img ? [NSString stringWithFormat:@" img=Y(%.0fx%.0f@%.0fx)", img.size.width, img.size.height, img.scale] : @" img=N";
+        extra = img ? [NSString stringWithFormat:@" img=Y(%.0fx%.0f@%.0fx) cr=%.0f",
+                       img.size.width, img.size.height, img.scale, view.layer.cornerRadius]
+                    : @" img=N";
     } else if ([view isKindOfClass:[UIButton class]] || [view isKindOfClass:[UIControl class]]) {
         extra = @" ctrl";
     }
