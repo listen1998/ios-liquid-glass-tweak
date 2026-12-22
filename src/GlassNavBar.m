@@ -1,4 +1,5 @@
 #import "GlassNavBar.h"
+#import "AppBarHooks.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <string.h>
@@ -296,6 +297,7 @@ static void LGT_ExtendContentBehindBar(UIView *bar) {
         }
 
         LGT_AdjustScrollViewsInside(bar, sib, barH, 0);
+        LGT_SyncFlutterTabSafeAreaInView(sib);
     }
 
     if (changedLayout) {
