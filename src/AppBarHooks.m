@@ -247,10 +247,16 @@ static void LGT_AppendViewTree(UIView *view,
     if ([view isKindOfClass:[UIVisualEffectView class]]) {
         UIVisualEffect *eff = ((UIVisualEffectView *)view).effect;
         extra = [NSString stringWithFormat:@" eff=%@", eff ? NSStringFromClass([eff class]) : @"nil"];
+    } else if ([view isKindOfClass:[UILabel class]]) {
+        NSString *txt = ((UILabel *)view).text;
+        if (txt.length > 0) extra = [NSString stringWithFormat:@" txt=\"%@\"", txt];
     } else if ([view isKindOfClass:[UIImageView class]]) {
         extra = ((UIImageView *)view).image ? @" img=Y" : @" img=N";
     } else if ([view isKindOfClass:[UIButton class]] || [view isKindOfClass:[UIControl class]]) {
         extra = @" ctrl";
+    }
+    if (view.gestureRecognizers.count > 0) {
+        extra = [extra stringByAppendingFormat:@" gest=%lu", (unsigned long)view.gestureRecognizers.count];
     }
 
     NSString *layerBg = (view.layer.backgroundColor && !view.backgroundColor)
@@ -296,6 +302,39 @@ NSArray<NSDictionary<NSString *, NSString *> *> *LGT_TargetBarMenuEntries(void) 
     return entries;
 }
 
+static void LGT_AppendAncestorsAndSiblings(UIView *target, UIView *root, NSMutableArray<NSString *> *outLines) {
+    if (!target || !target.superview) return;
+    [outLines addObject:@"=== 父级与同级视图 ==="];
+
+    UIView *parent = target.superview;
+    for (UIView *sib in parent.subviews) {
+        CGRect f = [sib convertRect:sib.bounds toView:root];
+        NSString *mark = (sib == target) ? @" <-- TARGET" : @"";
+        [outLines addObject:[NSString stringWithFormat:@"  sib: %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d a=%.2f%s%@",
+                             NSStringFromClass([sib class]),
+                             f.origin.y, f.size.height, f.size.width,
+                             LGT_DescribeColor(sib.backgroundColor),
+                             sib.opaque ? 1 : 0,
+                             sib.alpha,
+                             sib.hidden ? " HID" : "",
+                             mark]];
+    }
+
+    UIView *cur = parent;
+    NSUInteger level = 1;
+    while (cur && level <= 6) {
+        CGRect f = [cur convertRect:cur.bounds toView:root];
+        [outLines addObject:[NSString stringWithFormat:@"  up%lu: %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d",
+                             (unsigned long)level,
+                             NSStringFromClass([cur class]),
+                             f.origin.y, f.size.height, f.size.width,
+                             LGT_DescribeColor(cur.backgroundColor),
+                             cur.opaque ? 1 : 0]];
+        cur = cur.superview;
+        level++;
+    }
+}
+
 NSString *LGT_DumpSingleTargetBarTree(UIView *root, NSString *targetClassName) {
     if (!root || targetClassName.length == 0) return @"参数无效";
     Class targetCls = NSClassFromString(targetClassName);
@@ -314,6 +353,10 @@ NSString *LGT_DumpSingleTargetBarTree(UIView *root, NSString *targetClassName) {
         if ([v isKindOfClass:targetCls]) {
             found++;
             if (lines.count > 0) [lines addObject:@"---"];
+            if (found == 1) {
+                LGT_AppendAncestorsAndSiblings(v, root, lines);
+                [lines addObject:@"=== 目标视图树 ==="];
+            }
             LGT_AppendViewTree(v, root, 0, 5, 220, lines);
         }
         [queue addObjectsFromArray:v.subviews];
