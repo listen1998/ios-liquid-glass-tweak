@@ -9,7 +9,6 @@
   - 彻底隐藏宿主原底栏并保留点击事件转发与角标同步；
   - 替换为系统原生 iOS 26 `UITabBar`（具备液态玻璃悬浮胶囊与水滴滑动透镜）；
   - 自动延伸内容区容器与内部滚动视图底部 `contentInset` 实现穿透效果；
-  - 仅对 `QKCloudFlutterTabViewController` 下的 `FlutterView` 消除底部 `safeAreaInsets`（避免 `sab=34` 传入 Dart `MediaQuery.padding.bottom` 产生 34pt 底部留白）并触发 `updateViewportMetricsIfNeeded` 同步；
   - 从宿主视图树提取真实图标，并合成「我的」Tab 的圆形头像 + 外框 + 底部角标（启动与切换后自动延迟同步）。
 
 ## 目录结构
