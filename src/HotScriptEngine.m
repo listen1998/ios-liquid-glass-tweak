@@ -348,6 +348,30 @@ static NSString *LGT_BuildFlutterInspectionReport(UIWindow *window) {
             return LGT_BuildFlutterInspectionReport(window);
         };
 
+        lgtAPI[@"inspectFlutterParams"] = ^NSString * {
+            return LGT_InspectHomeFlutterParams(window);
+        };
+
+        lgtAPI[@"getProbeLog"] = ^NSString * {
+            return LGT_GetFlutterProbeLog();
+        };
+
+        lgtAPI[@"dumpVCKVC"] = ^NSString *(NSString *vid, NSString *keyPath) {
+            UIView *v = viewRegistry[vid];
+            if (!v || keyPath.length == 0) return @"参数无效";
+            UIResponder *resp = v.nextResponder;
+            while (resp && ![resp isKindOfClass:[UIViewController class]]) {
+                resp = resp.nextResponder;
+            }
+            if (!resp) return @"未找到所属 UIViewController";
+            @try {
+                id val = [resp valueForKeyPath:keyPath];
+                return val ? [val description] : @"(nil)";
+            } @catch (NSException *ex) {
+                return [NSString stringWithFormat:@"[KVC Error] %@", ex.reason ?: ex.name];
+            }
+        };
+
         lgtAPI[@"applyConfig"] = ^BOOL(JSValue *val) {
             if (!val || val.isUndefined || val.isNull) return NO;
             NSError *err = nil;

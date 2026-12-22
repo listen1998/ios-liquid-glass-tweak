@@ -17,4 +17,10 @@ NSString *LGT_DumpSingleTargetBarTree(UIView *root, NSString *targetClassName);
 /// 导出当前窗口中所有已命中目标栏（及 UITabBar / UINavigationBar）的父子层级与背景信息，方便精调。
 NSString *LGT_DumpTargetBarTrees(UIView *root);
 
+/// 获取运行时记录的 Flutter 参数 / bottomBarHeight 探测日志。
+NSString *LGT_GetFlutterProbeLog(void);
+
+/// 读取首页控制器 QKCloudHomePageViewController 及其三个 Flutter Tab 的参数、路由、背景色与 bottomBarHeight。
+NSString *LGT_InspectHomeFlutterParams(UIView *root);
+
 NS_ASSUME_NONNULL_END

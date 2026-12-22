@@ -295,6 +295,13 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
             showResult(@"Flutter 运行时探测", [[LGTHotScriptEngine shared] inspectFlutterReport]);
         }]];
 
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"查看 Flutter 参数与 bottomBarHeight"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            showResult(@"Flutter 参数与高度探测", LGT_InspectHomeFlutterParams(window));
+        }]];
+
         [hotSheet addAction:[UIAlertAction actionWithTitle:@"复制 JS 示例脚本"
                                                      style:UIAlertActionStyleDefault
                                                    handler:^(UIAlertAction * _Nonnull a) {

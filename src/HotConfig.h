@@ -21,6 +21,8 @@ extern NSString * const LGTConfigHotScriptURLKey;
 @property (nonatomic, assign, readonly) CGFloat iconSize;
 @property (nonatomic, assign, readonly) CGFloat avatarCanvasSize;
 @property (nonatomic, assign, readonly) BOOL autoLoadURLOnLaunch;
+@property (nonatomic, assign, readonly) BOOL forceFlutterFullScreen;
+@property (nonatomic, assign, readonly) CGFloat overrideBottomBarHeight; // < 0 表示不覆盖
 @property (nonatomic, copy, readonly) NSArray<NSString *> *hideClassNames;
 
 + (instancetype)shared;

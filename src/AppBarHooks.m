@@ -1,7 +1,9 @@
 #import "AppBarHooks.h"
 #import "GlassNavBar.h"
+#import "HotConfig.h"
 #import "SwizzleHelper.h"
 #import <objc/runtime.h>
+#import <string.h>
 
 typedef NS_ENUM(NSUInteger, LGTCustomBarID) {
     LGTCustomBarCommonPageTopBar = 0,
@@ -189,6 +191,102 @@ static const IMP kHookIMPs[LGTCustomBarCount] = {
     [LGTCustomBarQKMutilWindowControlBar] = (IMP)hook_layout_LGTCustomBarQKMutilWindowControlBar,
 };
 
+static NSMutableArray<NSString *> *LGT_ProbeLogBuffer(void) {
+    static NSMutableArray<NSString *> *buf = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        buf = [NSMutableArray array];
+    });
+    return buf;
+}
+
+static void LGT_AppendProbeLog(NSString *line) {
+    if (line.length == 0) return;
+    NSMutableArray<NSString *> *buf = LGT_ProbeLogBuffer();
+    @synchronized (buf) {
+        [buf addObject:line];
+        while (buf.count > 50) {
+            [buf removeObjectAtIndex:0];
+        }
+    }
+}
+
+static BOOL (*gOrigShouldUseFullScreenIMP)(id, SEL) = NULL;
+static double (*gOrigBottomBarHeightIMP)(id, SEL) = NULL;
+static void (*gOrigSetFlutterPageParamsIMP)(id, SEL, id) = NULL;
+
+static BOOL hook_shouldUseFullScreenLayout(id self, SEL _cmd) {
+    BOOL orig = gOrigShouldUseFullScreenIMP ? gOrigShouldUseFullScreenIMP(self, _cmd) : NO;
+    BOOL forced = [LGTHotConfig shared].forceFlutterFullScreen;
+    LGT_AppendProbeLog([NSString stringWithFormat:@"shouldUseFullScreen(%@) orig=%d -> %d",
+                        NSStringFromClass([self class]), orig ? 1 : 0, (forced ? 1 : (orig ? 1 : 0))]);
+    return forced ? YES : orig;
+}
+
+static double hook_bottomBarHeight(id self, SEL _cmd) {
+    double orig = gOrigBottomBarHeightIMP ? gOrigBottomBarHeightIMP(self, _cmd) : 0.0;
+    CGFloat overrideH = [LGTHotConfig shared].overrideBottomBarHeight;
+    double ret = (overrideH >= 0.0) ? (double)overrideH : orig;
+    LGT_AppendProbeLog([NSString stringWithFormat:@"bottomBarHeight orig=%.1f -> %.1f", orig, ret]);
+    return ret;
+}
+
+static void hook_setFlutterPageParams(id self, SEL _cmd, id params) {
+    NSString *desc = params ? [[params description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] : @"nil";
+    if (desc.length > 220) desc = [[desc substringToIndex:220] stringByAppendingString:@"..."];
+    LGT_AppendProbeLog([NSString stringWithFormat:@"setFlutterPageParams: %@", desc]);
+    if (gOrigSetFlutterPageParamsIMP) {
+        gOrigSetFlutterPageParamsIMP(self, _cmd, params);
+    }
+}
+
+static void LGT_InstallFlutterProbeHooks(void) {
+    Class qkFlutterCls = NSClassFromString(@"QKFlutterViewController");
+    if (qkFlutterCls) {
+        SEL fsSel = @selector(shouldUseFullScreenLayout);
+        Method m = class_getInstanceMethod(qkFlutterCls, fsSel);
+        if (m) {
+            char *retType = method_copyReturnType(m);
+            if (retType && (retType[0] == 'B' || retType[0] == 'c')) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(qkFlutterCls, fsSel, (IMP)hook_shouldUseFullScreenLayout, &orig)) {
+                    gOrigShouldUseFullScreenIMP = (BOOL (*)(id, SEL))orig;
+                }
+            }
+            if (retType) free(retType);
+        }
+    }
+
+    Class homeVCCls = NSClassFromString(@"QKCloudHomePageViewController");
+    if (homeVCCls) {
+        SEL bhSel = @selector(bottomBarHeight);
+        Method bhM = class_getInstanceMethod(homeVCCls, bhSel);
+        if (bhM) {
+            char *retType = method_copyReturnType(bhM);
+            if (retType && retType[0] == 'd') {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(homeVCCls, bhSel, (IMP)hook_bottomBarHeight, &orig)) {
+                    gOrigBottomBarHeightIMP = (double (*)(id, SEL))orig;
+                }
+            }
+            if (retType) free(retType);
+        }
+
+        SEL spSel = @selector(setFlutterPageParams:);
+        Method spM = class_getInstanceMethod(homeVCCls, spSel);
+        if (spM && method_getNumberOfArguments(spM) == 3) {
+            char *argType = method_copyArgumentType(spM, 2);
+            if (argType && argType[0] == '@') {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(homeVCCls, spSel, (IMP)hook_setFlutterPageParams, &orig)) {
+                    gOrigSetFlutterPageParamsIMP = (void (*)(id, SEL, id))orig;
+                }
+            }
+            if (argType) free(argType);
+        }
+    }
+}
+
 void LGT_InstallAppBarHooks(void) {
     SEL sel = @selector(layoutSubviews);
     for (NSUInteger i = 0; i < LGTCustomBarCount; i++) {
@@ -203,6 +301,7 @@ void LGT_InstallAppBarHooks(void) {
             NSLog(@"[LiquidGlassTweak] Hooked %@", name);
         }
     }
+    LGT_InstallFlutterProbeHooks();
 }
 
 BOOL LGT_ApplyAppBarIfMatched(UIView *view) {
@@ -443,5 +542,103 @@ NSString *LGT_DumpTargetBarTrees(UIView *root) {
     if (found == 0) {
         return @"当前页面未找到已配置的自定义栏或原生 UITabBar/UINavigationBar。";
     }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+NSString *LGT_GetFlutterProbeLog(void) {
+    NSMutableArray<NSString *> *buf = LGT_ProbeLogBuffer();
+    @synchronized (buf) {
+        if (buf.count == 0) return @"暂无 Hook 调用记录（可先切换一次 Tab 后再查看）。";
+        return [buf componentsJoinedByString:@"\n"];
+    }
+}
+
+static id LGT_SafeKVCValue(id obj, NSString *key) {
+    if (!obj || key.length == 0) return nil;
+    @try {
+        SEL sel = NSSelectorFromString(key);
+        if (![obj respondsToSelector:sel]) return nil;
+        return [obj valueForKey:key];
+    } @catch (NSException * __unused ex) {
+        return nil;
+    }
+}
+
+static void LGT_AppendFlutterVCSummary(NSString *label, id vcObj, NSMutableArray<NSString *> *lines) {
+    if (!vcObj || ![vcObj isKindOfClass:[UIViewController class]]) {
+        [lines addObject:[NSString stringWithFormat:@"  %@: (nil)", label]];
+        return;
+    }
+    UIViewController *vc = (UIViewController *)vcObj;
+    id pageName = LGT_SafeKVCValue(vc, @"pageName");
+    id pageRoute = LGT_SafeKVCValue(vc, @"pageRoute");
+    id params = LGT_SafeKVCValue(vc, @"params");
+    id fullScreen = LGT_SafeKVCValue(vc, @"shouldUseFullScreenLayout");
+    NSString *pDesc = params ? [[params description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] : @"nil";
+    if (pDesc.length > 260) pDesc = [[pDesc substringToIndex:260] stringByAppendingString:@"..."];
+    [lines addObject:[NSString stringWithFormat:@"  %@: %@ route=%@ name=%@ fullScreen=%@ asab=%.0f bg=%@ h=%.0f",
+                      label,
+                      NSStringFromClass([vc class]),
+                      pageRoute ?: @"nil",
+                      pageName ?: @"nil",
+                      fullScreen ?: @"?",
+                      vc.additionalSafeAreaInsets.bottom,
+                      LGT_DescribeColor(vc.isViewLoaded ? vc.view.backgroundColor : nil),
+                      vc.isViewLoaded ? vc.view.bounds.size.height : 0.0]];
+    [lines addObject:[NSString stringWithFormat:@"     params=%@", pDesc]];
+}
+
+NSString *LGT_InspectHomeFlutterParams(UIView *root) {
+    if (!root) return @"root window 为空";
+    Class barCls = NSClassFromString(@"QKCloudHomeBottomBar");
+    Class homeVCCls = NSClassFromString(@"QKCloudHomePageViewController");
+    if (!barCls || !homeVCCls) return @"未找到 QKCloudHomeBottomBar 或 QKCloudHomePageViewController";
+
+    UIView *foundBar = nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    while (queue.count > 0) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if ([v isKindOfClass:barCls]) {
+            foundBar = v;
+            break;
+        }
+        [queue addObjectsFromArray:v.subviews];
+    }
+    if (!foundBar) return @"当前页面未找到 QKCloudHomeBottomBar";
+
+    UIResponder *resp = foundBar.nextResponder;
+    while (resp && ![resp isKindOfClass:homeVCCls]) {
+        resp = resp.nextResponder;
+    }
+    if (![resp isKindOfClass:homeVCCls]) return @"未向上找到 QKCloudHomePageViewController";
+
+    UIViewController *homeVC = (UIViewController *)resp;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:@"=== QKCloudHomePageViewController ==="];
+    [lines addObject:[NSString stringWithFormat:@"tabIndex=%@ lastTabIndex=%@ barCurIdx=%@ bottomBarHeight=%@ asab=%.0f",
+                      LGT_SafeKVCValue(homeVC, @"tabIndex") ?: @"?",
+                      LGT_SafeKVCValue(homeVC, @"lastTabIndex") ?: @"?",
+                      LGT_SafeKVCValue(foundBar, @"currentSelectedIndex") ?: @"?",
+                      LGT_SafeKVCValue(homeVC, @"bottomBarHeight") ?: @"?",
+                      homeVC.additionalSafeAreaInsets.bottom]];
+
+    id extParams = LGT_SafeKVCValue(homeVC, @"flutterExtParams");
+    NSString *extDesc = extParams ? [[extParams description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] : @"nil";
+    if (extDesc.length > 260) extDesc = [[extDesc substringToIndex:260] stringByAppendingString:@"..."];
+    [lines addObject:[NSString stringWithFormat:@"flutterExtParams=%@", extDesc]];
+
+    [lines addObject:@"=== Flutter Tab VCs ==="];
+    LGT_AppendFlutterVCSummary(@"flutterVCFile", LGT_SafeKVCValue(homeVC, @"flutterVCFile"), lines);
+    LGT_AppendFlutterVCSummary(@"flutterVCTransfer", LGT_SafeKVCValue(homeVC, @"flutterVCTransfer"), lines);
+    LGT_AppendFlutterVCSummary(@"flutterVCUser", LGT_SafeKVCValue(homeVC, @"flutterVCUser"), lines);
+
+    [lines addObject:@"=== Child VCs ==="];
+    for (UIViewController *child in homeVC.childViewControllers) {
+        LGT_AppendFlutterVCSummary(@"child", child, lines);
+    }
+
+    [lines addObject:@"=== Recent Probe Logs ==="];
+    [lines addObject:LGT_GetFlutterProbeLog()];
     return [lines componentsJoinedByString:@"\n"];
 }

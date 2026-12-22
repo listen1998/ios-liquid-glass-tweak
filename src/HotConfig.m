@@ -22,6 +22,8 @@ static CGFloat LGT_ClampFloat(CGFloat val, CGFloat minVal, CGFloat maxVal) {
 @property (nonatomic, assign, readwrite) CGFloat iconSize;
 @property (nonatomic, assign, readwrite) CGFloat avatarCanvasSize;
 @property (nonatomic, assign, readwrite) BOOL autoLoadURLOnLaunch;
+@property (nonatomic, assign, readwrite) BOOL forceFlutterFullScreen;
+@property (nonatomic, assign, readwrite) CGFloat overrideBottomBarHeight;
 @property (nonatomic, copy, readwrite) NSArray<NSString *> *hideClassNames;
 @end
 
@@ -65,6 +67,8 @@ static CGFloat LGT_ClampFloat(CGFloat val, CGFloat minVal, CGFloat maxVal) {
     _iconSize = 24.0;
     _avatarCanvasSize = 26.0;
     _autoLoadURLOnLaunch = NO;
+    _forceFlutterFullScreen = NO;
+    _overrideBottomBarHeight = -1.0;
     _hideClassNames = @[];
 }
 
@@ -175,6 +179,13 @@ static CGFloat LGT_ClampFloat(CGFloat val, CGFloat minVal, CGFloat maxVal) {
     if ([dict[@"autoLoadURLOnLaunch"] isKindOfClass:[NSNumber class]]) {
         _autoLoadURLOnLaunch = [dict[@"autoLoadURLOnLaunch"] boolValue];
     }
+    if ([dict[@"forceFlutterFullScreen"] isKindOfClass:[NSNumber class]]) {
+        _forceFlutterFullScreen = [dict[@"forceFlutterFullScreen"] boolValue];
+    }
+    if ([dict[@"overrideBottomBarHeight"] isKindOfClass:[NSNumber class]]) {
+        CGFloat raw = [dict[@"overrideBottomBarHeight"] doubleValue];
+        _overrideBottomBarHeight = (raw < 0.0) ? -1.0 : LGT_ClampFloat(raw, 0.0, 140.0);
+    }
     if ([dict[@"hideClassNames"] isKindOfClass:[NSArray class]]) {
         NSMutableArray<NSString *> *cleaned = [NSMutableArray array];
         for (id item in (NSArray *)dict[@"hideClassNames"]) {
@@ -256,6 +267,8 @@ static CGFloat LGT_ClampFloat(CGFloat val, CGFloat minVal, CGFloat maxVal) {
         @"iconSize": @(_iconSize),
         @"avatarCanvasSize": @(_avatarCanvasSize),
         @"autoLoadURLOnLaunch": @(_autoLoadURLOnLaunch),
+        @"forceFlutterFullScreen": @(_forceFlutterFullScreen),
+        @"overrideBottomBarHeight": @(_overrideBottomBarHeight),
         @"hideClassNames": _hideClassNames ?: @[],
         @"hotConfigURL": [defaults stringForKey:LGTConfigHotConfigURLKey] ?: @"",
         @"hotScriptURL": [defaults stringForKey:LGTConfigHotScriptURLKey] ?: @"",
