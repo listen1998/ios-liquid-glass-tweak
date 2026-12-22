@@ -224,41 +224,122 @@ static void LGT_HideDefaultBarBackgroundSubviews(UIView *bar) {
     }
 }
 
-static void LGT_UpdateContentExtensionForBar(UIView *bar, BOOL extend) {
+/// 递归查找视图中是否包含尺寸可观的 UIScrollView（真正的可滚动内容）。
+static UIScrollView * _Nullable LGT_FindScrollView(UIView *view, NSUInteger depth) {
+    if (!view || depth > 8) return nil;
+    if ([view isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *sv = (UIScrollView *)view;
+        if (sv.bounds.size.width > 100.0 && sv.bounds.size.height > 100.0) {
+            return sv;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        UIScrollView *found = LGT_FindScrollView(sub, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+/// 把包住滚动视图的整条容器链（不含滚动视图本身的内部内容）拉到屏幕底部，
+/// 并让沿途不透明背景透明化，使滚动内容真正能滚到底栏玻璃下面。
+/// 同时记录原始状态以便关闭内容穿透时还原。
+static void LGT_ExtendContentChainForBar(UIView *bar, BOOL extend) {
     UIView *parent = bar.superview;
     if (!parent) return;
 
-    UIView *contentSib = nil;
+    // 在 bar 的同级视图中找包含 UIScrollView 的那一块（真正的内容页）
+    UIView *contentRoot = nil;
+    UIScrollView *scroll = nil;
     for (UIView *sib in parent.subviews) {
         if (sib == bar) continue;
-        if (sib.frame.origin.y <= 2.0 &&
-            sib.frame.size.width >= parent.bounds.size.width * 0.9 &&
-            sib.frame.size.height >= bar.frame.origin.y - 4.0) {
-            contentSib = sib;
+        UIScrollView *sv = LGT_FindScrollView(sib, 0);
+        if (sv) {
+            contentRoot = sib;
+            scroll = sv;
             break;
         }
     }
-    if (!contentSib) return;
+    if (!contentRoot) {
+        // 没找到滚动视图，退回原来的启发式：找覆盖全屏的兄弟视图
+        for (UIView *sib in parent.subviews) {
+            if (sib == bar) continue;
+            if (sib.frame.origin.y <= 2.0 &&
+                sib.frame.size.width >= parent.bounds.size.width * 0.9 &&
+                sib.frame.size.height >= bar.frame.origin.y - 4.0) {
+                contentRoot = sib;
+                break;
+            }
+        }
+    }
+    if (!contentRoot) return;
+
+    // 从 contentRoot 往上去到 parent 的整条链（含 contentRoot 自身）都要拉到底
+    NSMutableArray<UIView *> *chain = [NSMutableArray array];
+    UIView *cur = contentRoot;
+    while (cur && cur != parent) {
+        [chain addObject:cur];
+        cur = cur.superview;
+    }
 
     if (extend) {
-        if (!objc_getAssociatedObject(bar, kLGTSavedSibFrameKey)) {
-            objc_setAssociatedObject(bar,
-                                     kLGTSavedSibFrameKey,
-                                     [NSValue valueWithCGRect:contentSib.frame],
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // 首次记录每条链的原始 frame 与不透明背景
+        NSMutableArray<NSDictionary *> *savedList = objc_getAssociatedObject(bar, kLGTSavedSibFrameKey);
+        if (!savedList) {
+            savedList = [NSMutableArray array];
+            for (UIView *v in chain) {
+                NSMutableDictionary *e = [@{
+                    @"view": [NSValue valueWithPointer:(__bridge void *)v],
+                    @"frame": [NSValue valueWithCGRect:v.frame],
+                } mutableCopy];
+                if (v.backgroundColor) {
+                    e[@"bg"] = v.backgroundColor;
+                }
+                [savedList addObject:e];
+            }
+            objc_setAssociatedObject(bar, kLGTSavedSibFrameKey, savedList, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        if (fabs(contentSib.frame.size.height - parent.bounds.size.height) > 1.0) {
-            CGRect f = contentSib.frame;
-            f.size.height = parent.bounds.size.height;
-            contentSib.frame = f;
+
+        // 拉高每一层容器，并放开裁剪，让内容能滚到底栏下面
+        for (UIView *v in chain) {
+            v.clipsToBounds = NO;
+            if (fabs(v.frame.size.height - parent.bounds.size.height) > 1.0) {
+                CGRect f = v.frame;
+                f.size.height = parent.bounds.size.height;
+                v.frame = f;
+            }
+        }
+
+        // 透明化外层容器的死背景（#F5F6F7 之类），让玻璃透出的是滚动内容
+        if ([contentRoot isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *rv = (UIScrollView *)contentRoot;
+            if (LGT_IsNonClearColor(rv.backgroundColor)) {
+                rv.backgroundColor = [UIColor clearColor];
+            }
+        }
+        // 若 contentRoot 是不透明容器，同样透明化其背景
+        if (LGT_IsNonClearColor(contentRoot.backgroundColor)) {
+            contentRoot.backgroundColor = [UIColor clearColor];
+            contentRoot.opaque = NO;
         }
     } else {
-        NSValue *savedFrame = objc_getAssociatedObject(bar, kLGTSavedSibFrameKey);
-        if (savedFrame) {
-            contentSib.frame = [savedFrame CGRectValue];
+        NSArray<NSDictionary *> *savedList = objc_getAssociatedObject(bar, kLGTSavedSibFrameKey);
+        if (savedList.count > 0) {
+            for (NSDictionary *e in savedList) {
+                UIView *v = (__bridge UIView *)((NSValue *)e[@"view"]).pointerValue;
+                if (!v) continue;
+                v.frame = [(NSValue *)e[@"frame"] CGRectValue];
+                v.clipsToBounds = YES;
+                if (e[@"bg"]) {
+                    v.backgroundColor = (UIColor *)e[@"bg"];
+                }
+            }
             objc_setAssociatedObject(bar, kLGTSavedSibFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
+}
+
+static void LGT_UpdateContentExtensionForBar(UIView *bar, BOOL extend) {
+    LGT_ExtendContentChainForBar(bar, extend);
 }
 
 static void LGT_TriggerTapOnView(UIView *targetView) {
@@ -329,6 +410,19 @@ static BOOL LGT_HasVisibleTipsBadge(UIView *view) {
         if (LGT_HasVisibleTipsBadge(sub)) return YES;
     }
     return NO;
+}
+
+static UIImage *LGT_FindFirstImageViewImage(UIView *view) {
+    if (!view) return nil;
+    if ([view isKindOfClass:[UIImageView class]]) {
+        UIImageView *iv = (UIImageView *)view;
+        if (iv.image && !iv.hidden && iv.alpha > 0.01) return iv.image;
+    }
+    for (UIView *sub in view.subviews) {
+        UIImage *img = LGT_FindFirstImageViewImage(sub);
+        if (img) return img;
+    }
+    return nil;
 }
 
 static UIImage *LGT_SymbolForTabTitle(NSString *title, NSUInteger index, BOOL selected) {
@@ -536,8 +630,10 @@ static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStac
             NSMutableArray<UITabBarItem *> *items = [NSMutableArray arrayWithCapacity:arranged.count];
             for (NSUInteger i = 0; i < arranged.count; i++) {
                 NSString *title = LGT_FindFirstLabelText(arranged[i]) ?: [NSString stringWithFormat:@"Tab %lu", (unsigned long)(i + 1)];
-                UIImage *img = LGT_SymbolForTabTitle(title, i, NO);
-                UIImage *selImg = LGT_SymbolForTabTitle(title, i, YES);
+                // 优先使用原按钮上的真实图标，抓不到才回退到 SF Symbol
+                UIImage *realImg = LGT_FindFirstImageViewImage(arranged[i]);
+                UIImage *img = realImg ?: LGT_SymbolForTabTitle(title, i, NO);
+                UIImage *selImg = realImg ?: LGT_SymbolForTabTitle(title, i, YES);
                 UITabBarItem *item = [[UITabBarItem alloc] initWithTitle:title image:img selectedImage:selImg];
                 item.tag = (NSInteger)i;
                 [items addObject:item];
