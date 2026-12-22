@@ -1,11 +1,12 @@
 #import "GlassNavBar.h"
 #import "AppBarHooks.h"
+#import "FloatingGlassTabBar.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
 NSString * const LGTConfigEnabledKey            = @"com.lgt.enabled";
 NSString * const LGTConfigQKBottomBarEnabledKey = @"com.lgt.qkBottomBarEnabled";
-NSString * const LGTConfigUseNativeTabBarKey    = @"com.lgt.useNativeTabBar";
+NSString * const LGTConfigTabBarModeKey         = @"com.lgt.tabBarMode";
 NSString * const LGTConfigExtendContentKey      = @"com.lgt.extendContent";
 NSString * const LGTConfigCustomBarsEnabledKey  = @"com.lgt.customBarsEnabled";
 NSString * const LGTConfigHighlightBarsKey      = @"com.lgt.highlightBars";
@@ -18,12 +19,27 @@ static const void *kLGTAppliedStyleKey = &kLGTAppliedStyleKey;
 static const void *kLGTSavedViewsKey = &kLGTSavedViewsKey;
 static const void *kLGTNativeTabBarKey = &kLGTNativeTabBarKey;
 static const void *kLGTNativeDelegateKey = &kLGTNativeDelegateKey;
-static const void *kLGTSavedSibFrameKey = &kLGTSavedSibFrameKey;
+static const void *kLGTFloatingTabBarKey = &kLGTFloatingTabBarKey;
+static const void *kLGTIconCacheKey = &kLGTIconCacheKey;
+static const void *kLGTSavedSibStatesKey = &kLGTSavedSibStatesKey;
+static const void *kLGTSavedConstraintsKey = &kLGTSavedConstraintsKey;
+static const void *kLGTSavedScrollInsetsKey = &kLGTSavedScrollInsetsKey;
 
 static BOOL LGT_BoolConfig(NSString *key, BOOL defaultValue) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     id val = [defaults objectForKey:key];
     return val ? [val boolValue] : defaultValue;
+}
+
+static LGTTabBarMode LGT_CurrentTabBarMode(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id val = [defaults objectForKey:LGTConfigTabBarModeKey];
+    if (!val) return LGTTabBarModeNativeUITabBar;
+    NSInteger mode = [val integerValue];
+    if (mode < LGTTabBarModeNativeUITabBar || mode > LGTTabBarModeInPlaceGlass) {
+        return LGTTabBarModeNativeUITabBar;
+    }
+    return (LGTTabBarMode)mode;
 }
 
 BOOL LGT_IsNativeLiquidGlassAvailable(void) {
@@ -88,6 +104,7 @@ static void LGT_SaveOriginalState(UIView *hostBar, UIView *target) {
         @"clips": @(target.clipsToBounds),
         @"alpha": @(target.alpha),
         @"hidden": @(target.hidden),
+        @"userInteraction": @(target.userInteractionEnabled),
     } mutableCopy];
 
     if ([target isKindOfClass:[UIStackView class]]) {
@@ -113,6 +130,9 @@ static void LGT_RestoreOriginalStates(UIView *hostBar) {
         v.clipsToBounds = [entry[@"clips"] boolValue];
         v.alpha = [entry[@"alpha"] doubleValue];
         v.hidden = [entry[@"hidden"] boolValue];
+        if (entry[@"userInteraction"]) {
+            v.userInteractionEnabled = [entry[@"userInteraction"] boolValue];
+        }
         if ([v isKindOfClass:[UIStackView class]] && entry[@"margins"]) {
             UIStackView *sv = (UIStackView *)v;
             sv.layoutMargins = [entry[@"margins"] UIEdgeInsetsValue];
@@ -224,40 +244,208 @@ static void LGT_HideDefaultBarBackgroundSubviews(UIView *bar) {
     }
 }
 
+static BOOL LGT_ConstraintTargetsBottomOfView(NSLayoutConstraint *c, UIView *view) {
+    if (c.firstItem == view && c.firstAttribute == NSLayoutAttributeBottom) return YES;
+    if (c.secondItem == view && c.secondAttribute == NSLayoutAttributeBottom) return YES;
+    return NO;
+}
+
+static BOOL LGT_ConstraintIsRelevantBottomLimit(NSLayoutConstraint *c,
+                                                UIView *contentSib,
+                                                UIView *bar,
+                                                UIView *parent) {
+    if (!c.active || !LGT_ConstraintTargetsBottomOfView(c, contentSib)) return NO;
+    id other = (c.firstItem == contentSib) ? c.secondItem : c.firstItem;
+    NSLayoutAttribute otherAttr = (c.firstItem == contentSib) ? c.secondAttribute : c.firstAttribute;
+
+    if (other == bar && otherAttr == NSLayoutAttributeTop) return YES;
+    if (other == parent && otherAttr == NSLayoutAttributeBottom && fabs(c.constant) >= 20.0) return YES;
+    if (other == parent.safeAreaLayoutGuide && otherAttr == NSLayoutAttributeBottom) return YES;
+    return NO;
+}
+
+static void LGT_AdjustScrollViewsInside(UIView *bar, UIView *root, CGFloat deltaH, NSUInteger depth) {
+    if (!bar || !root || depth > 3 || deltaH < 20.0) return;
+    NSMapTable<UIScrollView *, NSDictionary *> *saved = objc_getAssociatedObject(bar, kLGTSavedScrollInsetsKey);
+    if (!saved) {
+        saved = [NSMapTable weakToStrongObjectsMapTable];
+        objc_setAssociatedObject(bar, kLGTSavedScrollInsetsKey, saved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    if ([root isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *sv = (UIScrollView *)root;
+        if (![saved objectForKey:sv] && sv.contentInset.bottom < deltaH * 0.5) {
+            UIEdgeInsets origInset = sv.contentInset;
+            UIEdgeInsets origInd = sv.verticalScrollIndicatorInsets;
+            [saved setObject:@{
+                @"inset": [NSValue valueWithUIEdgeInsets:origInset],
+                @"ind": [NSValue valueWithUIEdgeInsets:origInd],
+            } forKey:sv];
+
+            CGFloat targetBottom = MAX(origInset.bottom, deltaH);
+            UIEdgeInsets newInset = origInset;
+            newInset.bottom = targetBottom;
+            sv.contentInset = newInset;
+
+            UIEdgeInsets newInd = origInd;
+            newInd.bottom = MAX(origInd.bottom, deltaH);
+            sv.verticalScrollIndicatorInsets = newInd;
+        }
+        return;
+    }
+
+    for (UIView *sub in root.subviews) {
+        if (sub.hidden || sub.alpha <= 0.01) continue;
+        if (sub.bounds.size.width >= root.bounds.size.width * 0.85 &&
+            CGRectGetMaxY(sub.frame) >= root.bounds.size.height - 8.0) {
+            LGT_AdjustScrollViewsInside(bar, sub, deltaH, depth + 1);
+        }
+    }
+}
+
+static void LGT_RestoreContentExtensionForBar(UIView *bar) {
+    NSMutableArray<NSDictionary *> *savedConstraints = objc_getAssociatedObject(bar, kLGTSavedConstraintsKey);
+    if (savedConstraints) {
+        for (NSDictionary *info in savedConstraints) {
+            NSLayoutConstraint *added = info[@"added"];
+            if (added) added.active = NO;
+            NSLayoutConstraint *orig = info[@"orig"];
+            if (orig) {
+                orig.constant = [info[@"constant"] doubleValue];
+                orig.active = [info[@"active"] boolValue];
+            }
+        }
+        objc_setAssociatedObject(bar, kLGTSavedConstraintsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    NSMapTable<UIView *, NSValue *> *savedSibs = objc_getAssociatedObject(bar, kLGTSavedSibStatesKey);
+    if (savedSibs) {
+        for (UIView *sib in savedSibs) {
+            NSValue *frameVal = [savedSibs objectForKey:sib];
+            if (frameVal) sib.frame = [frameVal CGRectValue];
+        }
+        objc_setAssociatedObject(bar, kLGTSavedSibStatesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    NSMapTable<UIScrollView *, NSDictionary *> *savedScrolls = objc_getAssociatedObject(bar, kLGTSavedScrollInsetsKey);
+    if (savedScrolls) {
+        for (UIScrollView *sv in savedScrolls) {
+            NSDictionary *info = [savedScrolls objectForKey:sv];
+            if (info[@"inset"]) sv.contentInset = [info[@"inset"] UIEdgeInsetsValue];
+            if (info[@"ind"]) sv.verticalScrollIndicatorInsets = [info[@"ind"] UIEdgeInsetsValue];
+        }
+        objc_setAssociatedObject(bar, kLGTSavedScrollInsetsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
 static void LGT_UpdateContentExtensionForBar(UIView *bar, BOOL extend) {
     UIView *parent = bar.superview;
     if (!parent) return;
 
-    UIView *contentSib = nil;
+    if (!extend) {
+        LGT_RestoreContentExtensionForBar(bar);
+        return;
+    }
+
+    CGFloat parentW = parent.bounds.size.width;
+    CGFloat parentH = parent.bounds.size.height;
+    CGFloat barY = bar.frame.origin.y;
+    CGFloat barH = bar.bounds.size.height;
+    if (parentW <= 40.0 || parentH <= 80.0 || barY <= 40.0) return;
+
+    NSMutableArray<UIView *> *contentSibs = [NSMutableArray array];
     for (UIView *sib in parent.subviews) {
-        if (sib == bar) continue;
+        if (sib == bar || sib.hidden || sib.alpha <= 0.01) continue;
         if (sib.frame.origin.y <= 2.0 &&
-            sib.frame.size.width >= parent.bounds.size.width * 0.9 &&
-            sib.frame.size.height >= bar.frame.origin.y - 4.0) {
-            contentSib = sib;
-            break;
+            sib.frame.size.width >= parentW * 0.9 &&
+            sib.frame.size.height >= barY - 6.0) {
+            [contentSibs addObject:sib];
         }
     }
-    if (!contentSib) return;
+    if (contentSibs.count == 0) return;
 
-    if (extend) {
-        if (!objc_getAssociatedObject(bar, kLGTSavedSibFrameKey)) {
-            objc_setAssociatedObject(bar,
-                                     kLGTSavedSibFrameKey,
-                                     [NSValue valueWithCGRect:contentSib.frame],
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSMapTable<UIView *, NSValue *> *savedSibs = objc_getAssociatedObject(bar, kLGTSavedSibStatesKey);
+    if (!savedSibs) {
+        savedSibs = [NSMapTable weakToStrongObjectsMapTable];
+        objc_setAssociatedObject(bar, kLGTSavedSibStatesKey, savedSibs, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSMutableArray<NSDictionary *> *savedConstraints = objc_getAssociatedObject(bar, kLGTSavedConstraintsKey);
+    if (!savedConstraints) {
+        savedConstraints = [NSMutableArray array];
+        objc_setAssociatedObject(bar, kLGTSavedConstraintsKey, savedConstraints, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    BOOL changedLayout = NO;
+    for (UIView *contentSib in contentSibs) {
+        if (![savedSibs objectForKey:contentSib]) {
+            [savedSibs setObject:[NSValue valueWithCGRect:contentSib.frame] forKey:contentSib];
         }
-        if (fabs(contentSib.frame.size.height - parent.bounds.size.height) > 1.0) {
+
+        // 1. 若同级内容视图通过 Auto Layout 约束底边到 bar.top / parent.safeArea / parent.bottom-98，先改写约束
+        if (!contentSib.translatesAutoresizingMaskIntoConstraints) {
+            NSArray<NSLayoutConstraint *> *parentConstraints = [parent.constraints copy];
+            for (NSLayoutConstraint *c in parentConstraints) {
+                if (!LGT_ConstraintIsRelevantBottomLimit(c, contentSib, bar, parent)) continue;
+                id other = (c.firstItem == contentSib) ? c.secondItem : c.firstItem;
+                NSLayoutAttribute otherAttr = (c.firstItem == contentSib) ? c.secondAttribute : c.firstAttribute;
+
+                if (other == parent && otherAttr == NSLayoutAttributeBottom) {
+                    [savedConstraints addObject:@{
+                        @"orig": c,
+                        @"active": @(c.active),
+                        @"constant": @(c.constant),
+                    }];
+                    c.constant = 0.0;
+                    changedLayout = YES;
+                } else {
+                    NSLayoutConstraint *replacement = [contentSib.bottomAnchor constraintEqualToAnchor:parent.bottomAnchor];
+                    replacement.priority = c.priority;
+                    [savedConstraints addObject:@{
+                        @"orig": c,
+                        @"active": @(c.active),
+                        @"constant": @(c.constant),
+                        @"added": replacement,
+                    }];
+                    c.active = NO;
+                    replacement.active = YES;
+                    changedLayout = YES;
+                }
+            }
+
+            // 检查固定高度约束（例如 contentSib.height == 776）
+            NSArray<NSLayoutConstraint *> *selfConstraints = [contentSib.constraints copy];
+            for (NSLayoutConstraint *c in selfConstraints) {
+                if (!c.active || c.firstItem != contentSib || c.firstAttribute != NSLayoutAttributeHeight || c.secondItem != nil) {
+                    continue;
+                }
+                if (fabs(c.constant - barY) <= 6.0) {
+                    NSLayoutConstraint *replacement = [contentSib.bottomAnchor constraintEqualToAnchor:parent.bottomAnchor];
+                    [savedConstraints addObject:@{
+                        @"orig": c,
+                        @"active": @(c.active),
+                        @"constant": @(c.constant),
+                        @"added": replacement,
+                    }];
+                    c.active = NO;
+                    replacement.active = YES;
+                    changedLayout = YES;
+                }
+            }
+        }
+
+        // 2. Frame 布局或即时高度延伸，让内容真正铺到 y = parentH
+        if (fabs(contentSib.frame.size.height - parentH) > 1.0) {
             CGRect f = contentSib.frame;
-            f.size.height = parent.bounds.size.height;
+            f.size.height = parentH;
             contentSib.frame = f;
         }
-    } else {
-        NSValue *savedFrame = objc_getAssociatedObject(bar, kLGTSavedSibFrameKey);
-        if (savedFrame) {
-            contentSib.frame = [savedFrame CGRectValue];
-            objc_setAssociatedObject(bar, kLGTSavedSibFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
+
+        // 3. 适度补足滚动视图底部 inset，防止最底行被悬浮胶囊遮住
+        LGT_AdjustScrollViewsInside(bar, contentSib, barH, 0);
+    }
+
+    if (changedLayout) {
+        [parent setNeedsLayout];
     }
 }
 
@@ -290,28 +478,28 @@ static void LGT_TriggerTapOnView(UIView *targetView) {
     }
 }
 
-@interface LGTNativeTabBarDelegate : NSObject <UITabBarDelegate>
-@property (nonatomic, weak) UIView *hostBar;
-@property (nonatomic, weak) UIStackView *sourceStack;
-@end
+static void LGT_HideOriginalBarSubviews(UIView *bar, NSInteger keepTag) {
+    if (!bar) return;
+    bar.opaque = NO;
+    bar.backgroundColor = nil;
+    bar.layer.backgroundColor = NULL;
+    bar.userInteractionEnabled = YES;
+    bar.clipsToBounds = NO;
 
-@implementation LGTNativeTabBarDelegate
-- (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
-    (void)tabBar;
-    UIStackView *stack = self.sourceStack;
-    if (!stack) return;
-    NSInteger idx = item.tag;
-    NSArray<UIView *> *items = stack.arrangedSubviews;
-    if (idx >= 0 && idx < (NSInteger)items.count) {
-        LGT_TriggerTapOnView(items[idx]);
+    for (UIView *sub in bar.subviews) {
+        if (sub.tag == keepTag) continue;
+        LGT_MakeTransparent(bar, sub);
+        sub.hidden = YES;
+        sub.alpha = 0.0;
+        sub.userInteractionEnabled = NO;
     }
 }
-@end
 
 static NSString *LGT_FindFirstLabelText(UIView *view) {
     if ([view isKindOfClass:[UILabel class]]) {
-        NSString *t = ((UILabel *)view).text;
-        if (t.length > 0) return t;
+        UILabel *label = (UILabel *)view;
+        if (label.text.length > 0) return label.text;
+        if (label.attributedText.string.length > 0) return label.attributedText.string;
     }
     for (UIView *sub in view.subviews) {
         NSString *t = LGT_FindFirstLabelText(sub);
@@ -331,19 +519,182 @@ static BOOL LGT_HasVisibleTipsBadge(UIView *view) {
     return NO;
 }
 
+static UIImageView *LGT_FindPrimaryIconImageView(UIView *root) {
+    if (!root) return nil;
+    Class tipsCls = NSClassFromString(@"QKCloudHomeBottomItemTipsView");
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    UIImageView *best = nil;
+    CGFloat bestScore = CGFLOAT_MAX;
+
+    while (queue.count > 0) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+
+        if (tipsCls && [v isKindOfClass:tipsCls]) continue;
+        // 注意：父级 UIStackView 被本插件隐藏（hidden=YES, alpha=0），所以这里不要跳过顶层根，只跳过宿主内部显式隐藏的小图标
+        if (v != root && [v isKindOfClass:[UIImageView class]]) {
+            UIImageView *iv = (UIImageView *)v;
+            if (!iv.hidden && iv.alpha > 0.05 && iv.image != nil) {
+                CGFloat maxDim = MAX(iv.bounds.size.width, iv.bounds.size.height);
+                if (maxDim < 1.0) maxDim = MAX(iv.image.size.width, iv.image.size.height);
+                if (maxDim >= 12.0 && maxDim <= 48.0) {
+                    CGFloat score = fabs(maxDim - 24.0);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = iv;
+                    }
+                }
+            }
+            continue;
+        }
+        if (v != root && v.hidden) continue;
+        [queue addObjectsFromArray:v.subviews];
+    }
+    return best;
+}
+
+static BOOL LGT_IsImageMostlyMonochrome(UIImage *image) {
+    CGImageRef cgImg = image.CGImage;
+    if (!cgImg) return YES;
+
+    const size_t dim = 12;
+    uint8_t pixels[dim * dim * 4];
+    memset(pixels, 0, sizeof(pixels));
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(pixels, dim, dim, 8, dim * 4, colorSpace,
+                                             (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big));
+    CGColorSpaceRelease(colorSpace);
+    if (!ctx) return NO;
+
+    CGContextDrawImage(ctx, CGRectMake(0, 0, dim, dim), cgImg);
+    CGContextRelease(ctx);
+
+    NSUInteger visible = 0;
+    NSUInteger colorful = 0;
+    for (size_t i = 0; i < dim * dim; i++) {
+        uint8_t r = pixels[i * 4 + 0];
+        uint8_t g = pixels[i * 4 + 1];
+        uint8_t b = pixels[i * 4 + 2];
+        uint8_t a = pixels[i * 4 + 3];
+        if (a < 32) continue;
+        visible++;
+        uint8_t mx = MAX(r, MAX(g, b));
+        uint8_t mn = MIN(r, MIN(g, b));
+        if ((mx - mn) > 42) colorful++;
+    }
+    if (visible == 0) return YES;
+    return ((CGFloat)colorful / (CGFloat)visible) < 0.18;
+}
+
+static UIImage *LGT_NormalizeTabIcon(UIImage *source, BOOL forceTemplate) {
+    if (!source) return nil;
+    CGSize target = CGSizeMake(24.0, 24.0);
+    CGSize srcSize = source.size;
+    if (srcSize.width <= 0.1 || srcSize.height <= 0.1) return nil;
+
+    CGFloat scale = MIN(target.width / srcSize.width, target.height / srcSize.height);
+    CGSize drawSize = CGSizeMake(srcSize.width * scale, srcSize.height * scale);
+    CGRect drawRect = CGRectMake((target.width - drawSize.width) * 0.5,
+                                 (target.height - drawSize.height) * 0.5,
+                                 drawSize.width,
+                                 drawSize.height);
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.opaque = NO;
+    fmt.scale = 0.0; // 自动跟随当前屏幕倍图
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target format:fmt];
+    UIImage *rendered = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull __unused ctx) {
+        [source drawInRect:drawRect];
+    }];
+
+    BOOL useTemplate = forceTemplate ||
+                       source.renderingMode == UIImageRenderingModeAlwaysTemplate ||
+                       LGT_IsImageMostlyMonochrome(source);
+    return [rendered imageWithRenderingMode:(useTemplate ? UIImageRenderingModeAlwaysTemplate : UIImageRenderingModeAlwaysOriginal)];
+}
+
+static void LGT_UpdateCachedIconsForTab(UIView *hostBar,
+                                       UIView *itemView,
+                                       NSUInteger index,
+                                       BOOL isSelected,
+                                       UIImage **outNormal,
+                                       UIImage **outSelected) {
+    NSMutableDictionary<NSNumber *, NSMutableDictionary *> *cache = objc_getAssociatedObject(hostBar, kLGTIconCacheKey);
+    if (!cache) {
+        cache = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(hostBar, kLGTIconCacheKey, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSMutableDictionary *entry = cache[@(index)];
+    if (!entry) {
+        entry = [NSMutableDictionary dictionary];
+        cache[@(index)] = entry;
+    }
+
+    UIImageView *iv = LGT_FindPrimaryIconImageView(itemView);
+    if (iv && iv.image) {
+        BOOL templateHint = (iv.image.renderingMode == UIImageRenderingModeAlwaysTemplate);
+        UIImage *raw = iv.image;
+        NSString *rawKey = isSelected ? @"rawSelected" : @"rawNormal";
+        NSString *normKey = isSelected ? @"normSelected" : @"normNormal";
+        if (entry[rawKey] != raw) {
+            UIImage *norm = LGT_NormalizeTabIcon(raw, templateHint);
+            if (norm) {
+                entry[rawKey] = raw;
+                entry[normKey] = norm;
+            }
+        }
+    }
+
+    UIImage *normal = entry[@"normNormal"] ?: entry[@"normSelected"];
+    UIImage *selected = entry[@"normSelected"] ?: entry[@"normNormal"];
+    if (outNormal) *outNormal = normal;
+    if (outSelected) *outSelected = selected;
+}
+
 static UIImage *LGT_SymbolForTabTitle(NSString *title, NSUInteger index, BOOL selected) {
     NSString *name = @"circle";
-    if ([title containsString:@"首页"] || index == 0) {
+    if ([title containsString:@"首页"] || (title.length == 0 && index == 0)) {
         name = selected ? @"house.fill" : @"house";
-    } else if ([title containsString:@"文件"] || index == 1) {
+    } else if ([title containsString:@"文件"] || (title.length == 0 && index == 1)) {
         name = selected ? @"folder.fill" : @"folder";
-    } else if ([title containsString:@"传输"] || index == 2) {
+    } else if ([title containsString:@"传输"] || (title.length == 0 && index == 2)) {
         name = selected ? @"arrow.up.arrow.down.circle.fill" : @"arrow.up.arrow.down.circle";
-    } else if ([title containsString:@"我的"] || index == 3) {
+    } else if ([title containsString:@"我的"] || (title.length == 0 && index == 3)) {
         name = selected ? @"person.fill" : @"person";
     }
     return [UIImage systemImageNamed:name];
 }
+
+static void LGT_SchedulePostTapSync(UIView *hostBar) {
+    if (!hostBar) return;
+    __weak UIView *weakBar = hostBar;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIView *b = weakBar;
+        if (b) {
+            LGT_ApplyLiquidGlassToQKBottomBar(b);
+        }
+    });
+}
+
+@interface LGTNativeTabBarDelegate : NSObject <UITabBarDelegate>
+@property (nonatomic, weak) UIView *hostBar;
+@property (nonatomic, weak) UIStackView *sourceStack;
+@end
+
+@implementation LGTNativeTabBarDelegate
+- (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
+    (void)tabBar;
+    UIStackView *stack = self.sourceStack;
+    if (!stack) return;
+    NSInteger idx = item.tag;
+    NSArray<UIView *> *items = stack.arrangedSubviews;
+    if (idx >= 0 && idx < (NSInteger)items.count) {
+        LGT_TriggerTapOnView(items[idx]);
+        LGT_SchedulePostTapSync(self.hostBar);
+    }
+}
+@end
 
 void LGT_RemoveLiquidGlassFromView(UIView *view) {
     if (!view) return;
@@ -358,6 +709,11 @@ void LGT_RemoveLiquidGlassFromView(UIView *view) {
         [nativeTabBar removeFromSuperview];
         objc_setAssociatedObject(view, kLGTNativeTabBarKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(view, kLGTNativeDelegateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    LGTFloatingGlassTabBar *floatingBar = objc_getAssociatedObject(view, kLGTFloatingTabBarKey);
+    if (floatingBar) {
+        [floatingBar removeFromSuperview];
+        objc_setAssociatedObject(view, kLGTFloatingTabBarKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     LGT_UpdateContentExtensionForBar(view, NO);
     LGT_RestoreOriginalStates(view);
@@ -486,22 +842,44 @@ void LGT_ApplyLiquidGlassToNavigationBar(UINavigationBar *navBar) {
     LGT_EnsureGlassViewOnBar(navBar, insets, 22.0, LGTGlassBarStylePill);
 }
 
-static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStack) {
-    // 清理可能残留的旧模式 UIGlassEffect 视图
-    UIVisualEffectView *oldGlass = objc_getAssociatedObject(bar, kLGTGlassViewKey);
-    if (oldGlass) {
-        [oldGlass removeFromSuperview];
-        objc_setAssociatedObject(bar, kLGTGlassViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(bar, kLGTAppliedStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+static void LGT_RemoveModeViews(UIView *bar, BOOL removeGlass, BOOL removeNative, BOOL removeFloating, BOOL restoreOrig) {
+    if (removeGlass) {
+        UIVisualEffectView *oldGlass = objc_getAssociatedObject(bar, kLGTGlassViewKey);
+        if (oldGlass) {
+            [oldGlass removeFromSuperview];
+            objc_setAssociatedObject(bar, kLGTGlassViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(bar, kLGTAppliedStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
     }
+    if (removeNative) {
+        UITabBar *oldNative = objc_getAssociatedObject(bar, kLGTNativeTabBarKey);
+        if (oldNative) {
+            [oldNative removeFromSuperview];
+            objc_setAssociatedObject(bar, kLGTNativeTabBarKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(bar, kLGTNativeDelegateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    if (removeFloating) {
+        LGTFloatingGlassTabBar *oldFloating = objc_getAssociatedObject(bar, kLGTFloatingTabBarKey);
+        if (oldFloating) {
+            [oldFloating removeFromSuperview];
+            objc_setAssociatedObject(bar, kLGTFloatingTabBarKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    if (restoreOrig) {
+        LGT_RestoreOriginalStates(bar);
+        LGT_MakeTransparent(bar, bar);
+        bar.clipsToBounds = NO;
+    }
+}
 
-    // 隐藏原白底与原 UIStackView（保留在视图树中用于转发点击与读取角标状态）
-    for (UIView *sub in bar.subviews) {
-        if (sub.tag == LGTNativeTabBarTag) continue;
-        LGT_MakeTransparent(bar, sub);
-        sub.alpha = 0.0;
-        sub.userInteractionEnabled = NO;
-    }
+static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStack) {
+    BOOL hadOther = (objc_getAssociatedObject(bar, kLGTGlassViewKey) != nil ||
+                     objc_getAssociatedObject(bar, kLGTFloatingTabBarKey) != nil);
+    LGT_RemoveModeViews(bar, YES, NO, YES, hadOther);
+
+    // 完全隐藏原白底与原 UIStackView（hidden=YES + alpha=0 + 禁交互），仅保留视图树用于转发点击与提取图标/角标
+    LGT_HideOriginalBarSubviews(bar, LGTNativeTabBarTag);
 
     UITabBar *nativeBar = objc_getAssociatedObject(bar, kLGTNativeTabBarKey);
     LGTNativeTabBarDelegate *delegate = objc_getAssociatedObject(bar, kLGTNativeDelegateKey);
@@ -512,6 +890,13 @@ static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStac
         nativeBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         nativeBar.opaque = NO;
         nativeBar.backgroundColor = nil;
+        nativeBar.layer.backgroundColor = NULL;
+        nativeBar.barTintColor = nil;
+        nativeBar.translucent = YES;
+        nativeBar.clipsToBounds = NO;
+        nativeBar.userInteractionEnabled = YES;
+        nativeBar.tintColor = [UIColor colorWithRed:13.0/255.0 green:83.0/255.0 blue:1.0 alpha:1.0];
+        nativeBar.unselectedItemTintColor = [[UIColor labelColor] colorWithAlphaComponent:0.65];
 
         delegate = [[LGTNativeTabBarDelegate alloc] init];
         delegate.hostBar = bar;
@@ -522,7 +907,12 @@ static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStac
         objc_setAssociatedObject(bar, kLGTNativeDelegateKey, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [bar addSubview:nativeBar];
     } else {
+        delegate.hostBar = bar;
         delegate.sourceStack = tabStack;
+        nativeBar.opaque = NO;
+        nativeBar.backgroundColor = nil;
+        nativeBar.layer.backgroundColor = NULL;
+        nativeBar.userInteractionEnabled = YES;
         if (bar.subviews.lastObject != nativeBar) {
             [bar bringSubviewToFront:nativeBar];
         }
@@ -532,12 +922,18 @@ static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStac
 
     if (tabStack && tabStack.arrangedSubviews.count > 0) {
         NSArray<UIView *> *arranged = tabStack.arrangedSubviews;
+        NSInteger activeIdx = nativeBar.selectedItem ? nativeBar.selectedItem.tag : 0;
+
         if (nativeBar.items.count != arranged.count) {
             NSMutableArray<UITabBarItem *> *items = [NSMutableArray arrayWithCapacity:arranged.count];
             for (NSUInteger i = 0; i < arranged.count; i++) {
                 NSString *title = LGT_FindFirstLabelText(arranged[i]) ?: [NSString stringWithFormat:@"Tab %lu", (unsigned long)(i + 1)];
-                UIImage *img = LGT_SymbolForTabTitle(title, i, NO);
-                UIImage *selImg = LGT_SymbolForTabTitle(title, i, YES);
+                UIImage *realNormal = nil;
+                UIImage *realSelected = nil;
+                LGT_UpdateCachedIconsForTab(bar, arranged[i], i, ((NSInteger)i == activeIdx), &realNormal, &realSelected);
+
+                UIImage *img = realNormal ?: LGT_SymbolForTabTitle(title, i, NO);
+                UIImage *selImg = realSelected ?: LGT_SymbolForTabTitle(title, i, YES);
                 UITabBarItem *item = [[UITabBarItem alloc] initWithTitle:title image:img selectedImage:selImg];
                 item.tag = (NSInteger)i;
                 [items addObject:item];
@@ -547,12 +943,86 @@ static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStac
                 nativeBar.selectedItem = items.firstObject;
             }
         } else {
-            // 同步红点/数字角标
+            // 同步真实图标（含异步加载完成后的自动升级）与角标状态
             for (NSUInteger i = 0; i < arranged.count && i < nativeBar.items.count; i++) {
+                UITabBarItem *item = nativeBar.items[i];
+                UIImage *realNormal = nil;
+                UIImage *realSelected = nil;
+                LGT_UpdateCachedIconsForTab(bar, arranged[i], i, ((NSInteger)i == activeIdx), &realNormal, &realSelected);
+                if (realNormal && item.image != realNormal) {
+                    item.image = realNormal;
+                }
+                if (realSelected && item.selectedImage != realSelected) {
+                    item.selectedImage = realSelected;
+                }
+                NSString *title = LGT_FindFirstLabelText(arranged[i]);
+                if (title.length > 0 && ![item.title isEqualToString:title]) {
+                    item.title = title;
+                }
                 BOOL hasTip = LGT_HasVisibleTipsBadge(arranged[i]);
-                nativeBar.items[i].badgeValue = hasTip ? @" " : nil;
+                NSString *badge = hasTip ? @" " : nil;
+                if ((item.badgeValue != badge) && ![item.badgeValue isEqualToString:badge]) {
+                    item.badgeValue = badge;
+                }
             }
         }
+    }
+}
+
+static void LGT_ApplyFloatingTabBarToQKBottomBar(UIView *bar, UIStackView *tabStack) {
+    BOOL hadOther = (objc_getAssociatedObject(bar, kLGTGlassViewKey) != nil ||
+                     objc_getAssociatedObject(bar, kLGTNativeTabBarKey) != nil);
+    LGT_RemoveModeViews(bar, YES, YES, NO, hadOther);
+
+    // 完全隐藏原白底与原 UIStackView
+    LGT_HideOriginalBarSubviews(bar, LGTFloatingTabBarTag);
+
+    LGTFloatingGlassTabBar *floatingBar = objc_getAssociatedObject(bar, kLGTFloatingTabBarKey);
+    if (!floatingBar) {
+        floatingBar = [[LGTFloatingGlassTabBar alloc] initWithFrame:bar.bounds];
+        floatingBar.tag = LGTFloatingTabBarTag;
+        floatingBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        objc_setAssociatedObject(bar, kLGTFloatingTabBarKey, floatingBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [bar addSubview:floatingBar];
+    } else if (bar.subviews.lastObject != floatingBar) {
+        [bar bringSubviewToFront:floatingBar];
+    }
+
+    __weak UIView *weakBar = bar;
+    __weak UIStackView *weakStack = tabStack;
+    floatingBar.onSelectTab = ^(NSInteger index) {
+        UIStackView *stack = weakStack;
+        if (!stack) return;
+        NSArray<UIView *> *items = stack.arrangedSubviews;
+        if (index >= 0 && index < (NSInteger)items.count) {
+            LGT_TriggerTapOnView(items[index]);
+            LGT_SchedulePostTapSync(weakBar);
+        }
+    };
+
+    floatingBar.frame = bar.bounds;
+    [floatingBar applyGlassStyleClear:LGT_BoolConfig(LGTConfigUseClearStyleKey, NO)
+                          interactive:LGT_BoolConfig(LGTConfigInteractiveKey, YES)];
+
+    if (tabStack && tabStack.arrangedSubviews.count > 0) {
+        NSArray<UIView *> *arranged = tabStack.arrangedSubviews;
+        NSMutableArray<NSString *> *titles = [NSMutableArray arrayWithCapacity:arranged.count];
+        for (NSUInteger i = 0; i < arranged.count; i++) {
+            NSString *title = LGT_FindFirstLabelText(arranged[i]) ?: [NSString stringWithFormat:@"Tab %lu", (unsigned long)(i + 1)];
+            [titles addObject:title];
+        }
+        [floatingBar configureWithTitles:titles];
+
+        NSInteger activeIdx = floatingBar.selectedIndex;
+        for (NSUInteger i = 0; i < arranged.count; i++) {
+            UIImage *realNormal = nil;
+            UIImage *realSelected = nil;
+            LGT_UpdateCachedIconsForTab(bar, arranged[i], i, ((NSInteger)i == activeIdx), &realNormal, &realSelected);
+            [floatingBar setCustomNormalImage:realNormal selectedImage:realSelected atIndex:(NSInteger)i];
+            [floatingBar setBadgeVisible:LGT_HasVisibleTipsBadge(arranged[i]) atIndex:(NSInteger)i];
+        }
+    } else {
+        [floatingBar configureWithTitles:@[@"首页", @"文件", @"传输", @"我的"]];
     }
 }
 
@@ -574,7 +1044,7 @@ void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
     LGT_MakeTransparent(bar, bar);
     bar.clipsToBounds = NO;
 
-    // 2. 按需把同级内容视图延伸到屏幕底部，让列表内容真正穿过玻璃底栏
+    // 2. 按需把同级内容视图（含 Auto Layout 约束与 Frame）延伸到屏幕底部，让内容真正穿过玻璃底栏
     LGT_UpdateContentExtensionForBar(bar, LGT_BoolConfig(LGTConfigExtendContentKey, YES));
 
     UIStackView *tabStack = nil;
@@ -585,22 +1055,20 @@ void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
         }
     }
 
-    // 模式 A（默认）：用系统原生 UITabBar 完整替换旧底栏（自带 iOS 26 水滴透镜 + 滑动切换 + 弹性）
-    if (LGT_BoolConfig(LGTConfigUseNativeTabBarKey, YES)) {
+    LGTTabBarMode mode = LGT_CurrentTabBarMode();
+    if (mode == LGTTabBarModeNativeUITabBar) {
         LGT_ApplyNativeTabBarToQKBottomBar(bar, tabStack);
         return;
     }
-
-    // 模式 B：保留原按钮，原地替换为 UIGlassEffect 悬浮胶囊（需先移除可能存在的原生 TabBar）
-    UITabBar *oldNative = objc_getAssociatedObject(bar, kLGTNativeTabBarKey);
-    if (oldNative) {
-        [oldNative removeFromSuperview];
-        objc_setAssociatedObject(bar, kLGTNativeTabBarKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(bar, kLGTNativeDelegateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        LGT_RestoreOriginalStates(bar);
-        LGT_MakeTransparent(bar, bar);
-        bar.clipsToBounds = NO;
+    if (mode == LGTTabBarModeFloatingPill) {
+        LGT_ApplyFloatingTabBarToQKBottomBar(bar, tabStack);
+        return;
     }
+
+    // 模式 2：保留原按钮，原地替换为 UIGlassEffect 悬浮胶囊（无滑块）
+    BOOL hadOther = (objc_getAssociatedObject(bar, kLGTNativeTabBarKey) != nil ||
+                     objc_getAssociatedObject(bar, kLGTFloatingTabBarKey) != nil);
+    LGT_RemoveModeViews(bar, NO, YES, YES, hadOther);
 
     for (UIView *sub in bar.subviews) {
         if (sub.tag == LGTGlassViewTag) continue;
@@ -608,6 +1076,7 @@ void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
         if ([sub isKindOfClass:[UIStackView class]]) {
             UIStackView *sv = (UIStackView *)sub;
             LGT_MakeTransparent(bar, sv);
+            sv.hidden = NO;
             sv.alpha = 1.0;
             sv.userInteractionEnabled = YES;
             sv.layoutMargins = UIEdgeInsetsMake(0.0, 12.0, 0.0, 12.0);
@@ -673,7 +1142,11 @@ void LGT_ApplyLiquidGlassToCustomBar(UIView *bar,
 }
 
 static void LGT_RefreshBarsInView(UIView *view) {
-    if (view.tag == LGTGlassViewTag || view.tag == LGTNativeTabBarTag) return;
+    if (view.tag == LGTGlassViewTag ||
+        view.tag == LGTNativeTabBarTag ||
+        view.tag == LGTFloatingTabBarTag) {
+        return;
+    }
 
     if ([view isKindOfClass:[UITabBar class]]) {
         LGT_ApplyLiquidGlassToTabBar((UITabBar *)view);

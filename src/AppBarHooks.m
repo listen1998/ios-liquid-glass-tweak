@@ -251,7 +251,8 @@ static void LGT_AppendViewTree(UIView *view,
         NSString *txt = ((UILabel *)view).text;
         if (txt.length > 0) extra = [NSString stringWithFormat:@" txt=\"%@\"", txt];
     } else if ([view isKindOfClass:[UIImageView class]]) {
-        extra = ((UIImageView *)view).image ? @" img=Y" : @" img=N";
+        UIImage *img = ((UIImageView *)view).image;
+        extra = img ? [NSString stringWithFormat:@" img=Y(%.0fx%.0f@%.0fx)", img.size.width, img.size.height, img.scale] : @" img=N";
     } else if ([view isKindOfClass:[UIButton class]] || [view isKindOfClass:[UIControl class]]) {
         extra = @" ctrl";
     }
@@ -265,9 +266,12 @@ static void LGT_AppendViewTree(UIView *view,
     NSString *superName = (depth == 0 && view.superview)
         ? [NSString stringWithFormat:@" super=%@", NSStringFromClass([view.superview class])]
         : @"";
-    NSString *tag = (view.tag == LGTGlassViewTag) ? @" [LGT_GLASS]" : @"";
+    NSString *tag = @"";
+    if (view.tag == LGTGlassViewTag) tag = @" [LGT_GLASS]";
+    else if (view.tag == LGTNativeTabBarTag) tag = @" [LGT_NATIVE_TABBAR]";
+    else if (view.tag == LGTFloatingTabBarTag) tag = @" [LGT_FLOATING]";
 
-    [outLines addObject:[NSString stringWithFormat:@"%@%@%@%@ (y=%.0f h=%.0f w=%.0f) bg=%@%@ opq=%d clip=%d a=%.2f%s%@ sub=%lu lyr=%lu",
+    [outLines addObject:[NSString stringWithFormat:@"%@%@%@%@ (y=%.0f h=%.0f w=%.0f) bg=%@%@ opq=%d clip=%d ui=%d a=%.2f%s%@ sub=%lu lyr=%lu",
                          indent,
                          clsName,
                          tag,
@@ -277,6 +281,7 @@ static void LGT_AppendViewTree(UIView *view,
                          layerBg,
                          view.opaque ? 1 : 0,
                          view.clipsToBounds ? 1 : 0,
+                         view.userInteractionEnabled ? 1 : 0,
                          view.alpha,
                          view.hidden ? " HID" : "",
                          extra,
@@ -307,18 +312,44 @@ static void LGT_AppendAncestorsAndSiblings(UIView *target, UIView *root, NSMutab
     [outLines addObject:@"=== 父级与同级视图 ==="];
 
     UIView *parent = target.superview;
+    NSUInteger bottomConstraints = 0;
+    for (NSLayoutConstraint *c in parent.constraints) {
+        if (!c.active) continue;
+        if (c.firstAttribute == NSLayoutAttributeBottom || c.secondAttribute == NSLayoutAttributeBottom) {
+            bottomConstraints++;
+        }
+    }
+
     for (UIView *sib in parent.subviews) {
         CGRect f = [sib convertRect:sib.bounds toView:root];
         NSString *mark = (sib == target) ? @" <-- TARGET" : @"";
-        [outLines addObject:[NSString stringWithFormat:@"  sib: %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d a=%.2f%s%@",
+        [outLines addObject:[NSString stringWithFormat:@"  sib: %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d clip=%d al=%d a=%.2f%s%@",
                              NSStringFromClass([sib class]),
                              f.origin.y, f.size.height, f.size.width,
                              LGT_DescribeColor(sib.backgroundColor),
                              sib.opaque ? 1 : 0,
+                             sib.clipsToBounds ? 1 : 0,
+                             sib.translatesAutoresizingMaskIntoConstraints ? 0 : 1,
                              sib.alpha,
                              sib.hidden ? " HID" : "",
                              mark]];
+        if (sib != target && f.size.width >= parent.bounds.size.width * 0.9 && sib.subviews.count > 0) {
+            NSUInteger shown = 0;
+            for (UIView *csub in sib.subviews) {
+                if (shown >= 3) break;
+                CGRect cf = [csub convertRect:csub.bounds toView:root];
+                [outLines addObject:[NSString stringWithFormat:@"    sib> %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d clip=%d",
+                                     NSStringFromClass([csub class]),
+                                     cf.origin.y, cf.size.height, cf.size.width,
+                                     LGT_DescribeColor(csub.backgroundColor),
+                                     csub.opaque ? 1 : 0,
+                                     csub.clipsToBounds ? 1 : 0]];
+                shown++;
+            }
+        }
     }
+
+    [outLines addObject:[NSString stringWithFormat:@"  parent.bottomConstraints=%lu", (unsigned long)bottomConstraints]];
 
     UIView *cur = parent;
     NSUInteger level = 1;

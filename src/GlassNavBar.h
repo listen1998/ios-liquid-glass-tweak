@@ -5,7 +5,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// 用户可在调试面板中切换的配置键（存储在 NSUserDefaults）。
 extern NSString * const LGTConfigEnabledKey;            // BOOL, 默认 YES（总开关 / 原生栏）
 extern NSString * const LGTConfigQKBottomBarEnabledKey; // BOOL, 默认 YES（已精准适配的 QKCloudHomeBottomBar）
-extern NSString * const LGTConfigUseNativeTabBarKey;    // BOOL, 默认 YES（用系统原生 UITabBar 替换旧底栏）
+extern NSString * const LGTConfigTabBarModeKey;         // NSInteger, 默认 0（0=原生 UITabBar 真图标+滑动, 1=自绘悬浮滑块玻璃栏, 2=原地 UIGlassEffect 胶囊）
 extern NSString * const LGTConfigExtendContentKey;      // BOOL, 默认 YES（把内容区延伸到底部实现玻璃穿透）
 extern NSString * const LGTConfigCustomBarsEnabledKey;  // BOOL, 默认 NO（其他未精调自定义栏）
 extern NSString * const LGTConfigHighlightBarsKey;      // BOOL, 默认 NO（给目标自定义栏加彩色定位框）
@@ -13,9 +13,16 @@ extern NSString * const LGTConfigUseClearStyleKey;      // BOOL, 默认 NO (regu
 extern NSString * const LGTConfigInteractiveKey;        // BOOL, 默认 YES
 extern NSString * const LGTConfigShowBadgeKey;          // BOOL, 默认 YES
 
-/// 标记本插件插入的玻璃视图 / 原生 TabBar tag，避免调试导出或去背景逻辑误伤。
+typedef NS_ENUM(NSInteger, LGTTabBarMode) {
+    LGTTabBarModeNativeUITabBar = 0, // 系统原生 UITabBar（真实 iOS 26 水滴透镜滑动 + 原图标）
+    LGTTabBarModeFloatingPill   = 1, // 自绘悬浮液态玻璃胶囊（弹簧跟手滑块 + 原图标）
+    LGTTabBarModeInPlaceGlass   = 2, // 保留原按钮，原地 UIGlassEffect 胶囊（无滑块）
+};
+
+/// 标记本插件插入的玻璃视图 / 原生 TabBar / 自绘悬浮底栏 tag，避免调试导出或去背景逻辑误伤。
 static const NSInteger LGTGlassViewTag = 2026026;
 static const NSInteger LGTNativeTabBarTag = 2026027;
+static const NSInteger LGTFloatingTabBarTag = 2026028;
 
 typedef NS_ENUM(NSInteger, LGTGlassBarStyle) {
     LGTGlassBarStylePill = 0,     // 全圆角胶囊（height * 0.5）

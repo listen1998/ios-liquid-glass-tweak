@@ -93,7 +93,10 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     BOOL enabled = [([defaults objectForKey:LGTConfigEnabledKey] ?: @YES) boolValue];
     BOOL qkBottomEnabled = [([defaults objectForKey:LGTConfigQKBottomBarEnabledKey] ?: @YES) boolValue];
-    BOOL useNativeTabBar = [([defaults objectForKey:LGTConfigUseNativeTabBarKey] ?: @YES) boolValue];
+    NSInteger modeVal = [([defaults objectForKey:LGTConfigTabBarModeKey] ?: @(LGTTabBarModeNativeUITabBar)) integerValue];
+    if (modeVal < LGTTabBarModeNativeUITabBar || modeVal > LGTTabBarModeInPlaceGlass) {
+        modeVal = LGTTabBarModeNativeUITabBar;
+    }
     BOOL extendContent = [([defaults objectForKey:LGTConfigExtendContentKey] ?: @YES) boolValue];
     BOOL customEnabled = [([defaults objectForKey:LGTConfigCustomBarsEnabledKey] ?: @NO) boolValue];
     BOOL highlight = [([defaults objectForKey:LGTConfigHighlightBarsKey] ?: @NO) boolValue];
@@ -101,7 +104,13 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
     BOOL interactive = [([defaults objectForKey:LGTConfigInteractiveKey] ?: @YES) boolValue];
     BOOL available = LGT_IsNativeLiquidGlassAvailable();
 
-    NSString *modeDesc = !qkBottomEnabled ? @"关闭" : (useNativeTabBar ? @"原生UITabBar" : @"原地UIGlassEffect");
+    NSString *modeName = @"原生 UITabBar";
+    if (modeVal == LGTTabBarModeFloatingPill) {
+        modeName = @"自绘悬浮滑块";
+    } else if (modeVal == LGTTabBarModeInPlaceGlass) {
+        modeName = @"原地玻璃(无滑块)";
+    }
+    NSString *modeDesc = !qkBottomEnabled ? @"关闭" : modeName;
     NSString *msg = [NSString stringWithFormat:@"UIGlassEffect: %@\n首页底栏: %@ | 内容穿透: %@ | 风格: %@",
                      available ? @"可用" : @"不可用(已回退模糊)",
                      modeDesc,
@@ -120,12 +129,41 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
         LGT_RefreshAllBars();
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:(useNativeTabBar ? @"切换为：原地 UIGlassEffect 胶囊" : @"切换为：系统原生 UITabBar 替换")
+    [sheet addAction:[UIAlertAction actionWithTitle:@"切换底栏模式 (原生UITabBar / 自绘滑块 / 原地)…"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
         (void)action;
-        [defaults setBool:!useNativeTabBar forKey:LGTConfigUseNativeTabBarKey];
-        LGT_RefreshAllBars();
+        UIAlertController *modeSheet = [UIAlertController alertControllerWithTitle:@"选择首页底栏模式"
+                                                                           message:@"默认推荐：原生 UITabBar（真实 iOS 26 水滴透镜 + 原图标）"
+                                                                    preferredStyle:UIAlertControllerStyleActionSheet];
+        [modeSheet addAction:[UIAlertAction actionWithTitle:(modeVal == LGTTabBarModeNativeUITabBar ? @"✓ 原生 UITabBar（真图标+水滴滑动）" : @"原生 UITabBar（真图标+水滴滑动）")
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            [defaults setInteger:LGTTabBarModeNativeUITabBar forKey:LGTConfigTabBarModeKey];
+            LGT_RefreshAllBars();
+        }]];
+        [modeSheet addAction:[UIAlertAction actionWithTitle:(modeVal == LGTTabBarModeFloatingPill ? @"✓ 自绘悬浮滑块液态底栏" : @"自绘悬浮滑块液态底栏")
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            [defaults setInteger:LGTTabBarModeFloatingPill forKey:LGTConfigTabBarModeKey];
+            LGT_RefreshAllBars();
+        }]];
+        [modeSheet addAction:[UIAlertAction actionWithTitle:(modeVal == LGTTabBarModeInPlaceGlass ? @"✓ 原地 UIGlassEffect 胶囊（无滑块）" : @"原地 UIGlassEffect 胶囊（无滑块）")
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            [defaults setInteger:LGTTabBarModeInPlaceGlass forKey:LGTConfigTabBarModeKey];
+            LGT_RefreshAllBars();
+        }]];
+        [modeSheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        if (modeSheet.popoverPresentationController) {
+            modeSheet.popoverPresentationController.sourceView = window;
+            modeSheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(window.bounds),
+                                                                            CGRectGetMidY(window.bounds), 1, 1);
+        }
+        [topVC presentViewController:modeSheet animated:YES completion:nil];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:(extendContent ? @"关闭内容区穿透到底部" : @"开启内容区穿透到底部")
