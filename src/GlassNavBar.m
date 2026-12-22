@@ -5,6 +5,8 @@
 
 NSString * const LGTConfigEnabledKey            = @"com.lgt.enabled";
 NSString * const LGTConfigQKBottomBarEnabledKey = @"com.lgt.qkBottomBarEnabled";
+NSString * const LGTConfigUseNativeTabBarKey    = @"com.lgt.useNativeTabBar";
+NSString * const LGTConfigExtendContentKey      = @"com.lgt.extendContent";
 NSString * const LGTConfigCustomBarsEnabledKey  = @"com.lgt.customBarsEnabled";
 NSString * const LGTConfigHighlightBarsKey      = @"com.lgt.highlightBars";
 NSString * const LGTConfigUseClearStyleKey      = @"com.lgt.useClearStyle";
@@ -14,6 +16,9 @@ NSString * const LGTConfigShowBadgeKey          = @"com.lgt.showBadge";
 static const void *kLGTGlassViewKey = &kLGTGlassViewKey;
 static const void *kLGTAppliedStyleKey = &kLGTAppliedStyleKey;
 static const void *kLGTSavedViewsKey = &kLGTSavedViewsKey;
+static const void *kLGTNativeTabBarKey = &kLGTNativeTabBarKey;
+static const void *kLGTNativeDelegateKey = &kLGTNativeDelegateKey;
+static const void *kLGTSavedSibFrameKey = &kLGTSavedSibFrameKey;
 
 static BOOL LGT_BoolConfig(NSString *key, BOOL defaultValue) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -219,6 +224,127 @@ static void LGT_HideDefaultBarBackgroundSubviews(UIView *bar) {
     }
 }
 
+static void LGT_UpdateContentExtensionForBar(UIView *bar, BOOL extend) {
+    UIView *parent = bar.superview;
+    if (!parent) return;
+
+    UIView *contentSib = nil;
+    for (UIView *sib in parent.subviews) {
+        if (sib == bar) continue;
+        if (sib.frame.origin.y <= 2.0 &&
+            sib.frame.size.width >= parent.bounds.size.width * 0.9 &&
+            sib.frame.size.height >= bar.frame.origin.y - 4.0) {
+            contentSib = sib;
+            break;
+        }
+    }
+    if (!contentSib) return;
+
+    if (extend) {
+        if (!objc_getAssociatedObject(bar, kLGTSavedSibFrameKey)) {
+            objc_setAssociatedObject(bar,
+                                     kLGTSavedSibFrameKey,
+                                     [NSValue valueWithCGRect:contentSib.frame],
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (fabs(contentSib.frame.size.height - parent.bounds.size.height) > 1.0) {
+            CGRect f = contentSib.frame;
+            f.size.height = parent.bounds.size.height;
+            contentSib.frame = f;
+        }
+    } else {
+        NSValue *savedFrame = objc_getAssociatedObject(bar, kLGTSavedSibFrameKey);
+        if (savedFrame) {
+            contentSib.frame = [savedFrame CGRectValue];
+            objc_setAssociatedObject(bar, kLGTSavedSibFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+
+static void LGT_TriggerTapOnView(UIView *targetView) {
+    if (!targetView) return;
+    if ([targetView isKindOfClass:[UIControl class]]) {
+        [(UIControl *)targetView sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return;
+    }
+
+    for (UIGestureRecognizer *gr in targetView.gestureRecognizers) {
+        @try {
+            Ivar targetsIvar = class_getInstanceVariable([UIGestureRecognizer class], "_targets");
+            if (!targetsIvar) continue;
+            id targets = object_getIvar(gr, targetsIvar);
+            if (![targets isKindOfClass:[NSArray class]]) continue;
+            for (id container in (NSArray *)targets) {
+                Ivar tIvar = class_getInstanceVariable([container class], "_target");
+                Ivar aIvar = class_getInstanceVariable([container class], "_action");
+                if (!tIvar || !aIvar) continue;
+                id target = object_getIvar(container, tIvar);
+                ptrdiff_t offset = ivar_getOffset(aIvar);
+                SEL action = *(SEL *)((const char *)(__bridge const void *)container + offset);
+                if (target && action && [target respondsToSelector:action]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(target, action, gr);
+                }
+            }
+        } @catch (NSException * __unused ex) {
+        }
+    }
+}
+
+@interface LGTNativeTabBarDelegate : NSObject <UITabBarDelegate>
+@property (nonatomic, weak) UIView *hostBar;
+@property (nonatomic, weak) UIStackView *sourceStack;
+@end
+
+@implementation LGTNativeTabBarDelegate
+- (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
+    (void)tabBar;
+    UIStackView *stack = self.sourceStack;
+    if (!stack) return;
+    NSInteger idx = item.tag;
+    NSArray<UIView *> *items = stack.arrangedSubviews;
+    if (idx >= 0 && idx < (NSInteger)items.count) {
+        LGT_TriggerTapOnView(items[idx]);
+    }
+}
+@end
+
+static NSString *LGT_FindFirstLabelText(UIView *view) {
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)view).text;
+        if (t.length > 0) return t;
+    }
+    for (UIView *sub in view.subviews) {
+        NSString *t = LGT_FindFirstLabelText(sub);
+        if (t.length > 0) return t;
+    }
+    return nil;
+}
+
+static BOOL LGT_HasVisibleTipsBadge(UIView *view) {
+    Class tipsCls = NSClassFromString(@"QKCloudHomeBottomItemTipsView");
+    if (tipsCls && [view isKindOfClass:tipsCls]) {
+        return !view.hidden && view.alpha > 0.05;
+    }
+    for (UIView *sub in view.subviews) {
+        if (LGT_HasVisibleTipsBadge(sub)) return YES;
+    }
+    return NO;
+}
+
+static UIImage *LGT_SymbolForTabTitle(NSString *title, NSUInteger index, BOOL selected) {
+    NSString *name = @"circle";
+    if ([title containsString:@"首页"] || index == 0) {
+        name = selected ? @"house.fill" : @"house";
+    } else if ([title containsString:@"文件"] || index == 1) {
+        name = selected ? @"folder.fill" : @"folder";
+    } else if ([title containsString:@"传输"] || index == 2) {
+        name = selected ? @"arrow.up.arrow.down.circle.fill" : @"arrow.up.arrow.down.circle";
+    } else if ([title containsString:@"我的"] || index == 3) {
+        name = selected ? @"person.fill" : @"person";
+    }
+    return [UIImage systemImageNamed:name];
+}
+
 void LGT_RemoveLiquidGlassFromView(UIView *view) {
     if (!view) return;
     UIVisualEffectView *glassView = objc_getAssociatedObject(view, kLGTGlassViewKey);
@@ -227,6 +353,13 @@ void LGT_RemoveLiquidGlassFromView(UIView *view) {
         objc_setAssociatedObject(view, kLGTGlassViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(view, kLGTAppliedStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    UITabBar *nativeTabBar = objc_getAssociatedObject(view, kLGTNativeTabBarKey);
+    if (nativeTabBar) {
+        [nativeTabBar removeFromSuperview];
+        objc_setAssociatedObject(view, kLGTNativeTabBarKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, kLGTNativeDelegateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    LGT_UpdateContentExtensionForBar(view, NO);
     LGT_RestoreOriginalStates(view);
 }
 
@@ -252,8 +385,6 @@ static void LGT_EnsureGlassViewWithFrame(UIView *bar,
     if (!glassView) {
         glassView = [[UIVisualEffectView alloc] initWithEffect:LGT_CreateGlassEffect(useClear, interactive)];
         glassView.tag = LGTGlassViewTag;
-        glassView.opaque = NO;
-        glassView.backgroundColor = [UIColor clearColor];
         glassView.userInteractionEnabled = NO;
         glassView.clipsToBounds = YES;
         glassView.layer.cornerCurve = kCACornerCurveContinuous;
@@ -271,6 +402,11 @@ static void LGT_EnsureGlassViewWithFrame(UIView *bar,
             [bar sendSubviewToBack:glassView];
         }
     }
+
+    // 每次布局强制置空，防止宿主主题/UIAppearance把 UIVisualEffectView 染成 #000000(1.00)
+    glassView.opaque = NO;
+    glassView.backgroundColor = nil;
+    glassView.layer.backgroundColor = NULL;
 
     if (CGRectIsEmpty(targetFrame) || targetFrame.size.width <= 0 || targetFrame.size.height <= 0) {
         return;
@@ -300,7 +436,7 @@ static void LGT_EnsureGlassViewOnBar(UIView *bar,
 }
 
 void LGT_ApplyLiquidGlassToTabBar(UITabBar *tabBar) {
-    if (!tabBar) return;
+    if (!tabBar || tabBar.tag == LGTNativeTabBarTag) return;
 
     if (!LGT_BoolConfig(LGTConfigEnabledKey, YES)) {
         LGT_RemoveLiquidGlassFromView(tabBar);
@@ -350,6 +486,76 @@ void LGT_ApplyLiquidGlassToNavigationBar(UINavigationBar *navBar) {
     LGT_EnsureGlassViewOnBar(navBar, insets, 22.0, LGTGlassBarStylePill);
 }
 
+static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStack) {
+    // 清理可能残留的旧模式 UIGlassEffect 视图
+    UIVisualEffectView *oldGlass = objc_getAssociatedObject(bar, kLGTGlassViewKey);
+    if (oldGlass) {
+        [oldGlass removeFromSuperview];
+        objc_setAssociatedObject(bar, kLGTGlassViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bar, kLGTAppliedStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    // 隐藏原白底与原 UIStackView（保留在视图树中用于转发点击与读取角标状态）
+    for (UIView *sub in bar.subviews) {
+        if (sub.tag == LGTNativeTabBarTag) continue;
+        LGT_MakeTransparent(bar, sub);
+        sub.alpha = 0.0;
+        sub.userInteractionEnabled = NO;
+    }
+
+    UITabBar *nativeBar = objc_getAssociatedObject(bar, kLGTNativeTabBarKey);
+    LGTNativeTabBarDelegate *delegate = objc_getAssociatedObject(bar, kLGTNativeDelegateKey);
+
+    if (!nativeBar) {
+        nativeBar = [[UITabBar alloc] initWithFrame:bar.bounds];
+        nativeBar.tag = LGTNativeTabBarTag;
+        nativeBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        nativeBar.opaque = NO;
+        nativeBar.backgroundColor = nil;
+
+        delegate = [[LGTNativeTabBarDelegate alloc] init];
+        delegate.hostBar = bar;
+        delegate.sourceStack = tabStack;
+        nativeBar.delegate = delegate;
+
+        objc_setAssociatedObject(bar, kLGTNativeTabBarKey, nativeBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bar, kLGTNativeDelegateKey, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [bar addSubview:nativeBar];
+    } else {
+        delegate.sourceStack = tabStack;
+        if (bar.subviews.lastObject != nativeBar) {
+            [bar bringSubviewToFront:nativeBar];
+        }
+    }
+
+    nativeBar.frame = bar.bounds;
+
+    if (tabStack && tabStack.arrangedSubviews.count > 0) {
+        NSArray<UIView *> *arranged = tabStack.arrangedSubviews;
+        if (nativeBar.items.count != arranged.count) {
+            NSMutableArray<UITabBarItem *> *items = [NSMutableArray arrayWithCapacity:arranged.count];
+            for (NSUInteger i = 0; i < arranged.count; i++) {
+                NSString *title = LGT_FindFirstLabelText(arranged[i]) ?: [NSString stringWithFormat:@"Tab %lu", (unsigned long)(i + 1)];
+                UIImage *img = LGT_SymbolForTabTitle(title, i, NO);
+                UIImage *selImg = LGT_SymbolForTabTitle(title, i, YES);
+                UITabBarItem *item = [[UITabBarItem alloc] initWithTitle:title image:img selectedImage:selImg];
+                item.tag = (NSInteger)i;
+                [items addObject:item];
+            }
+            [nativeBar setItems:items animated:NO];
+            if (items.count > 0 && !nativeBar.selectedItem) {
+                nativeBar.selectedItem = items.firstObject;
+            }
+        } else {
+            // 同步红点/数字角标
+            for (NSUInteger i = 0; i < arranged.count && i < nativeBar.items.count; i++) {
+                BOOL hasTip = LGT_HasVisibleTipsBadge(arranged[i]);
+                nativeBar.items[i].badgeValue = hasTip ? @" " : nil;
+            }
+        }
+    }
+}
+
 void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
     if (!bar) return;
 
@@ -364,23 +570,49 @@ void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
         return;
     }
 
-    // 1. 宿主 bar 本身 bg=clear 但 opq=1，必须强制 opaque=NO，否则 Core Animation 会出黑底
+    // 1. 宿主 bar 本身透明化，防止出现黑色实底
     LGT_MakeTransparent(bar, bar);
     bar.clipsToBounds = NO;
 
+    // 2. 按需把同级内容视图延伸到屏幕底部，让列表内容真正穿过玻璃底栏
+    LGT_UpdateContentExtensionForBar(bar, LGT_BoolConfig(LGTConfigExtendContentKey, YES));
+
     UIStackView *tabStack = nil;
+    for (UIView *sub in bar.subviews) {
+        if ([sub isKindOfClass:[UIStackView class]]) {
+            tabStack = (UIStackView *)sub;
+            break;
+        }
+    }
+
+    // 模式 A（默认）：用系统原生 UITabBar 完整替换旧底栏（自带 iOS 26 水滴透镜 + 滑动切换 + 弹性）
+    if (LGT_BoolConfig(LGTConfigUseNativeTabBarKey, YES)) {
+        LGT_ApplyNativeTabBarToQKBottomBar(bar, tabStack);
+        return;
+    }
+
+    // 模式 B：保留原按钮，原地替换为 UIGlassEffect 悬浮胶囊（需先移除可能存在的原生 TabBar）
+    UITabBar *oldNative = objc_getAssociatedObject(bar, kLGTNativeTabBarKey);
+    if (oldNative) {
+        [oldNative removeFromSuperview];
+        objc_setAssociatedObject(bar, kLGTNativeTabBarKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bar, kLGTNativeDelegateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        LGT_RestoreOriginalStates(bar);
+        LGT_MakeTransparent(bar, bar);
+        bar.clipsToBounds = NO;
+    }
+
     for (UIView *sub in bar.subviews) {
         if (sub.tag == LGTGlassViewTag) continue;
 
         if ([sub isKindOfClass:[UIStackView class]]) {
-            // 2. 真实白底板 #2：UIStackView 自带 bg=#FFFFFF(1.00) opq=1，必须清空 backgroundColor 与 layer.backgroundColor
             UIStackView *sv = (UIStackView *)sub;
-            tabStack = sv;
             LGT_MakeTransparent(bar, sv);
+            sv.alpha = 1.0;
+            sv.userInteractionEnabled = YES;
             sv.layoutMargins = UIEdgeInsetsMake(0.0, 12.0, 0.0, 12.0);
             sv.layoutMarginsRelativeArrangement = YES;
 
-            // 保护各 Tab 容器（不碰图标、标题、Lottie、蓝点角标），仅确保容器自身 opaque=NO
             for (UIView *itemContainer in sv.arrangedSubviews) {
                 if (itemContainer.opaque && !LGT_IsNonClearColor(itemContainer.backgroundColor)) {
                     LGT_SaveOriginalState(bar, itemContainer);
@@ -390,7 +622,6 @@ void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
             continue;
         }
 
-        // 3. 真实白底板 #1：全尺寸空白 UIView (sub=0, bg=#FFFFFF opq=1)，隐藏并透明化
         if ([sub isMemberOfClass:[UIView class]] && sub.subviews.count == 0) {
             CGFloat barW = bar.bounds.size.width;
             CGFloat barH = bar.bounds.size.height;
@@ -402,12 +633,10 @@ void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
         }
     }
 
-    // 4. 计算悬浮胶囊位置：精确包裹 UIStackView 内的图标与标题（底部留出 Home Indicator 空间）
     CGRect targetFrame;
     if (tabStack && tabStack.bounds.size.height >= 40.0) {
         CGRect svFrame = tabStack.frame;
         CGFloat pillHeight = MAX(MIN(svFrame.size.height - 4.0, 62.0), 54.0);
-        // 图标(y+13)到文字底(y+57)的视觉中心略低于 stackView 几何中心 2pt
         CGFloat pillY = CGRectGetMidY(svFrame) + 2.0 - pillHeight * 0.5;
         targetFrame = CGRectMake(14.0, pillY, bar.bounds.size.width - 28.0, pillHeight);
     } else {
@@ -444,6 +673,8 @@ void LGT_ApplyLiquidGlassToCustomBar(UIView *bar,
 }
 
 static void LGT_RefreshBarsInView(UIView *view) {
+    if (view.tag == LGTGlassViewTag || view.tag == LGTNativeTabBarTag) return;
+
     if ([view isKindOfClass:[UITabBar class]]) {
         LGT_ApplyLiquidGlassToTabBar((UITabBar *)view);
         [view setNeedsLayout];
@@ -454,7 +685,6 @@ static void LGT_RefreshBarsInView(UIView *view) {
         [view setNeedsLayout];
     }
     for (UIView *sub in view.subviews) {
-        if (sub.tag == LGTGlassViewTag) continue;
         LGT_RefreshBarsInView(sub);
     }
 }

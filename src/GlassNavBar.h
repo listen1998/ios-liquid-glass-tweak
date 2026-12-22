@@ -3,16 +3,19 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /// 用户可在调试面板中切换的配置键（存储在 NSUserDefaults）。
-extern NSString * const LGTConfigEnabledKey;           // BOOL, 默认 YES（总开关 / 原生栏）
+extern NSString * const LGTConfigEnabledKey;            // BOOL, 默认 YES（总开关 / 原生栏）
 extern NSString * const LGTConfigQKBottomBarEnabledKey; // BOOL, 默认 YES（已精准适配的 QKCloudHomeBottomBar）
-extern NSString * const LGTConfigCustomBarsEnabledKey; // BOOL, 默认 NO（其他未精调自定义栏）
-extern NSString * const LGTConfigHighlightBarsKey;     // BOOL, 默认 NO（给目标自定义栏加彩色定位框）
-extern NSString * const LGTConfigUseClearStyleKey;     // BOOL, 默认 NO (regular)
-extern NSString * const LGTConfigInteractiveKey;       // BOOL, 默认 YES
-extern NSString * const LGTConfigShowBadgeKey;         // BOOL, 默认 YES
+extern NSString * const LGTConfigUseNativeTabBarKey;    // BOOL, 默认 YES（用系统原生 UITabBar 替换旧底栏）
+extern NSString * const LGTConfigExtendContentKey;      // BOOL, 默认 YES（把内容区延伸到底部实现玻璃穿透）
+extern NSString * const LGTConfigCustomBarsEnabledKey;  // BOOL, 默认 NO（其他未精调自定义栏）
+extern NSString * const LGTConfigHighlightBarsKey;      // BOOL, 默认 NO（给目标自定义栏加彩色定位框）
+extern NSString * const LGTConfigUseClearStyleKey;      // BOOL, 默认 NO (regular)
+extern NSString * const LGTConfigInteractiveKey;        // BOOL, 默认 YES
+extern NSString * const LGTConfigShowBadgeKey;          // BOOL, 默认 YES
 
-/// 标记本插件插入的玻璃视图 tag，避免调试导出或去背景逻辑误伤。
+/// 标记本插件插入的玻璃视图 / 原生 TabBar tag，避免调试导出或去背景逻辑误伤。
 static const NSInteger LGTGlassViewTag = 2026026;
+static const NSInteger LGTNativeTabBarTag = 2026027;
 
 typedef NS_ENUM(NSInteger, LGTGlassBarStyle) {
     LGTGlassBarStylePill = 0,     // 全圆角胶囊（height * 0.5）

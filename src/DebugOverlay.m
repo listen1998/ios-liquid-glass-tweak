@@ -93,28 +93,46 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     BOOL enabled = [([defaults objectForKey:LGTConfigEnabledKey] ?: @YES) boolValue];
     BOOL qkBottomEnabled = [([defaults objectForKey:LGTConfigQKBottomBarEnabledKey] ?: @YES) boolValue];
+    BOOL useNativeTabBar = [([defaults objectForKey:LGTConfigUseNativeTabBarKey] ?: @YES) boolValue];
+    BOOL extendContent = [([defaults objectForKey:LGTConfigExtendContentKey] ?: @YES) boolValue];
     BOOL customEnabled = [([defaults objectForKey:LGTConfigCustomBarsEnabledKey] ?: @NO) boolValue];
     BOOL highlight = [([defaults objectForKey:LGTConfigHighlightBarsKey] ?: @NO) boolValue];
     BOOL useClear = [([defaults objectForKey:LGTConfigUseClearStyleKey] ?: @NO) boolValue];
     BOOL interactive = [([defaults objectForKey:LGTConfigInteractiveKey] ?: @YES) boolValue];
     BOOL available = LGT_IsNativeLiquidGlassAvailable();
 
-    NSString *msg = [NSString stringWithFormat:@"UIGlassEffect: %@\n首页底栏: %@ | 其他栏: %@ | 风格: %@ | 交互: %@",
+    NSString *modeDesc = !qkBottomEnabled ? @"关闭" : (useNativeTabBar ? @"原生UITabBar" : @"原地UIGlassEffect");
+    NSString *msg = [NSString stringWithFormat:@"UIGlassEffect: %@\n首页底栏: %@ | 内容穿透: %@ | 风格: %@",
                      available ? @"可用" : @"不可用(已回退模糊)",
-                     qkBottomEnabled ? @"开" : @"关",
-                     customEnabled ? @"开" : @"关",
-                     useClear ? @"clear" : @"regular",
-                     interactive ? @"开" : @"关"];
+                     modeDesc,
+                     extendContent ? @"开" : @"关",
+                     useClear ? @"clear" : @"regular"];
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"LiquidGlassTweak 设置"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:(qkBottomEnabled ? @"🟢 关闭首页底栏液态玻璃" : @"🟢 开启首页底栏液态玻璃")
+    [sheet addAction:[UIAlertAction actionWithTitle:(qkBottomEnabled ? @"🟢 关闭首页底栏改造 (恢复原版)" : @"🟢 开启首页底栏改造")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
         (void)action;
         [defaults setBool:!qkBottomEnabled forKey:LGTConfigQKBottomBarEnabledKey];
+        LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(useNativeTabBar ? @"切换为：原地 UIGlassEffect 胶囊" : @"切换为：系统原生 UITabBar 替换")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        [defaults setBool:!useNativeTabBar forKey:LGTConfigUseNativeTabBarKey];
+        LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(extendContent ? @"关闭内容区穿透到底部" : @"开启内容区穿透到底部")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        [defaults setBool:!extendContent forKey:LGTConfigExtendContentKey];
         LGT_RefreshAllBars();
     }]];
 
