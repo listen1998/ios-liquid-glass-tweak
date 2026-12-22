@@ -325,33 +325,45 @@ static void LGT_AppendAncestorsAndSiblings(UIView *target, UIView *root, NSMutab
     for (UIView *sib in parent.subviews) {
         CGRect f = [sib convertRect:sib.bounds toView:root];
         NSString *mark = (sib == target) ? @" <-- TARGET" : @"";
-        [outLines addObject:[NSString stringWithFormat:@"  sib: %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d clip=%d al=%d a=%.2f%s%@",
+        [outLines addObject:[NSString stringWithFormat:@"  sib: %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d clip=%d al=%d sab=%.0f a=%.2f%s%@",
                              NSStringFromClass([sib class]),
                              f.origin.y, f.size.height, f.size.width,
                              LGT_DescribeColor(sib.backgroundColor),
                              sib.opaque ? 1 : 0,
                              sib.clipsToBounds ? 1 : 0,
                              sib.translatesAutoresizingMaskIntoConstraints ? 0 : 1,
+                             sib.safeAreaInsets.bottom,
                              sib.alpha,
                              sib.hidden ? " HID" : "",
                              mark]];
         if (sib != target && f.size.width >= parent.bounds.size.width * 0.9 && sib.subviews.count > 0) {
             NSUInteger shown = 0;
             for (UIView *csub in sib.subviews) {
-                if (shown >= 3) break;
+                if (shown >= 4) break;
                 CGRect cf = [csub convertRect:csub.bounds toView:root];
-                [outLines addObject:[NSString stringWithFormat:@"    sib> %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d clip=%d",
+                NSString *vcInfo = @"";
+                UIResponder *resp = csub.nextResponder;
+                if ([resp isKindOfClass:[UIViewController class]]) {
+                    UIViewController *vc = (UIViewController *)resp;
+                    vcInfo = [NSString stringWithFormat:@" vc=%@ asab=%.0f",
+                              NSStringFromClass([vc class]),
+                              vc.additionalSafeAreaInsets.bottom];
+                }
+                [outLines addObject:[NSString stringWithFormat:@"    sib> %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d clip=%d sab=%.0f%@",
                                      NSStringFromClass([csub class]),
                                      cf.origin.y, cf.size.height, cf.size.width,
                                      LGT_DescribeColor(csub.backgroundColor),
                                      csub.opaque ? 1 : 0,
-                                     csub.clipsToBounds ? 1 : 0]];
+                                     csub.clipsToBounds ? 1 : 0,
+                                     csub.safeAreaInsets.bottom,
+                                     vcInfo]];
                 shown++;
             }
         }
     }
 
-    [outLines addObject:[NSString stringWithFormat:@"  parent.bottomConstraints=%lu", (unsigned long)bottomConstraints]];
+    [outLines addObject:[NSString stringWithFormat:@"  parent.sab=%.0f bottomConstraints=%lu",
+                         parent.safeAreaInsets.bottom, (unsigned long)bottomConstraints]];
 
     UIView *cur = parent;
     NSUInteger level = 1;

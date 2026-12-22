@@ -21,6 +21,7 @@ static const void *kLGTNativeTabBarKey = &kLGTNativeTabBarKey;
 static const void *kLGTNativeDelegateKey = &kLGTNativeDelegateKey;
 static const void *kLGTFloatingTabBarKey = &kLGTFloatingTabBarKey;
 static const void *kLGTIconCacheKey = &kLGTIconCacheKey;
+static const void *kLGTInitialSyncDoneKey = &kLGTInitialSyncDoneKey;
 static const void *kLGTSavedSibStatesKey = &kLGTSavedSibStatesKey;
 static const void *kLGTSavedConstraintsKey = &kLGTSavedConstraintsKey;
 static const void *kLGTSavedScrollInsetsKey = &kLGTSavedScrollInsetsKey;
@@ -1108,6 +1109,21 @@ static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStac
 
     nativeBar.frame = bar.bounds;
 
+    if (!objc_getAssociatedObject(bar, kLGTInitialSyncDoneKey)) {
+        objc_setAssociatedObject(bar, kLGTInitialSyncDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        __weak UIView *weakBar = bar;
+        const double startupDelays[4] = { 0.30, 0.90, 1.80, 3.20 };
+        for (int s = 0; s < 4; s++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(startupDelays[s] * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                UIView *b = weakBar;
+                if (b) {
+                    LGT_ApplyLiquidGlassToQKBottomBar(b);
+                }
+            });
+        }
+    }
+
     if (tabStack && tabStack.arrangedSubviews.count > 0) {
         NSArray<UIView *> *arranged = tabStack.arrangedSubviews;
         NSInteger activeIdx = nativeBar.selectedItem ? nativeBar.selectedItem.tag : 0;
@@ -1132,26 +1148,51 @@ static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStac
             }
         } else {
             // 同步真实图标（含异步加载完成后的自动升级）与角标状态
+            BOOL iconUpdated = NO;
+            BOOL sizeOrModeChanged = NO;
             for (NSUInteger i = 0; i < arranged.count && i < nativeBar.items.count; i++) {
                 UITabBarItem *item = nativeBar.items[i];
                 UIImage *realNormal = nil;
                 UIImage *realSelected = nil;
                 LGT_UpdateCachedIconsForTab(bar, arranged[i], i, ((NSInteger)i == activeIdx), &realNormal, &realSelected);
                 if (realNormal && item.image != realNormal) {
+                    UIImage *prev = item.image;
+                    if (!prev ||
+                        !CGSizeEqualToSize(prev.size, realNormal.size) ||
+                        prev.renderingMode != realNormal.renderingMode) {
+                        sizeOrModeChanged = YES;
+                    }
                     item.image = realNormal;
+                    iconUpdated = YES;
                 }
                 if (realSelected && item.selectedImage != realSelected) {
+                    UIImage *prev = item.selectedImage;
+                    if (!prev ||
+                        !CGSizeEqualToSize(prev.size, realSelected.size) ||
+                        prev.renderingMode != realSelected.renderingMode) {
+                        sizeOrModeChanged = YES;
+                    }
                     item.selectedImage = realSelected;
+                    iconUpdated = YES;
                 }
                 NSString *title = LGT_FindFirstLabelText(arranged[i]);
                 if (title.length > 0 && ![item.title isEqualToString:title]) {
                     item.title = title;
+                    iconUpdated = YES;
                 }
                 BOOL hasTip = LGT_HasVisibleTipsBadge(arranged[i]);
                 NSString *badge = hasTip ? @" " : nil;
                 if ((item.badgeValue != badge) && ![item.badgeValue isEqualToString:badge]) {
                     item.badgeValue = badge;
                 }
+            }
+            if (sizeOrModeChanged) {
+                // iOS 26 UITabBar 有两层 _UITabButton（选中/未选中），当图标从模板符号升级为 AlwaysOriginal 合成头像时刷新一次 items
+                UITabBarItem *cur = nativeBar.selectedItem;
+                [nativeBar setItems:[nativeBar.items copy] animated:NO];
+                if (cur) nativeBar.selectedItem = cur;
+            } else if (iconUpdated) {
+                [nativeBar setNeedsLayout];
             }
         }
     }
