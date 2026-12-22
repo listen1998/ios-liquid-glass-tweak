@@ -1,6 +1,7 @@
 #import "GlassNavBar.h"
 #import "AppBarHooks.h"
 #import "FloatingGlassTabBar.h"
+#import "HotConfig.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -690,8 +691,8 @@ static UIImage *LGT_RenderCompositeTabIcon(UIView *itemView, NSArray<UIImageView
     CGFloat maxSide = MAX(unionRect.size.width, unionRect.size.height);
     if (maxSide <= 0.1) return nil;
 
-    const CGFloat canvasSide = 26.0;
-    const CGFloat drawSpan = 25.0;
+    const CGFloat canvasSide = [LGTHotConfig shared].avatarCanvasSize;
+    const CGFloat drawSpan = MAX(canvasSide - 1.0, 12.0);
     CGFloat scale = drawSpan / maxSide;
     CGFloat centerX = CGRectGetMidX(unionRect);
     CGFloat centerY = CGRectGetMidY(unionRect);
@@ -739,7 +740,8 @@ static UIImage *LGT_RenderCompositeTabIcon(UIView *itemView, NSArray<UIImageView
 
 static UIImage *LGT_NormalizeTabIcon(UIImage *source, BOOL forceTemplate) {
     if (!source) return nil;
-    CGSize target = CGSizeMake(24.0, 24.0);
+    CGFloat iconSide = [LGTHotConfig shared].iconSize;
+    CGSize target = CGSizeMake(iconSide, iconSide);
     CGSize srcSize = source.size;
     if (srcSize.width <= 0.1 || srcSize.height <= 0.1) return nil;
 
@@ -761,7 +763,7 @@ static UIImage *LGT_NormalizeTabIcon(UIImage *source, BOOL forceTemplate) {
 }
 
 static NSString *LGT_SignatureForIconViews(NSArray<UIImageView *> *iconViews) {
-    NSMutableString *sig = [NSMutableString string];
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"cfg=%.1f|", [LGTHotConfig shared].avatarCanvasSize];
     for (UIImageView *iv in iconViews) {
         [sig appendFormat:@"%p|%.1f|%.1f|%d|%.1f;",
          (__bridge const void *)iv.image,
@@ -819,12 +821,15 @@ static void LGT_UpdateCachedIconsForTab(UIView *hostBar,
             UIImageView *iv = iconViews.firstObject;
             BOOL templateHint = (iv.image.renderingMode == UIImageRenderingModeAlwaysTemplate);
             UIImage *raw = iv.image;
+            CGFloat iconSide = [LGTHotConfig shared].iconSize;
             NSString *rawKey = isSelected ? @"rawSelected" : @"rawNormal";
+            NSString *sizeKey = isSelected ? @"iconSizeSelected" : @"iconSizeNormal";
             NSString *normKey = isSelected ? @"normSelected" : @"normNormal";
-            if (entry[rawKey] != raw) {
+            if (entry[rawKey] != raw || fabs([entry[sizeKey] doubleValue] - iconSide) > 0.1) {
                 UIImage *norm = LGT_NormalizeTabIcon(raw, templateHint);
                 if (norm) {
                     entry[rawKey] = raw;
+                    entry[sizeKey] = @(iconSide);
                     entry[normKey] = norm;
                 }
             }
@@ -1084,8 +1089,8 @@ static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStac
         nativeBar.translucent = YES;
         nativeBar.clipsToBounds = NO;
         nativeBar.userInteractionEnabled = YES;
-        nativeBar.tintColor = [UIColor colorWithRed:13.0/255.0 green:83.0/255.0 blue:1.0 alpha:1.0];
-        nativeBar.unselectedItemTintColor = [[UIColor labelColor] colorWithAlphaComponent:0.65];
+        nativeBar.tintColor = [LGTHotConfig shared].accentColor;
+        nativeBar.unselectedItemTintColor = [LGTHotConfig shared].unselectedTintColor;
 
         delegate = [[LGTNativeTabBarDelegate alloc] init];
         delegate.hostBar = bar;
@@ -1102,12 +1107,18 @@ static void LGT_ApplyNativeTabBarToQKBottomBar(UIView *bar, UIStackView *tabStac
         nativeBar.backgroundColor = nil;
         nativeBar.layer.backgroundColor = NULL;
         nativeBar.userInteractionEnabled = YES;
+        nativeBar.tintColor = [LGTHotConfig shared].accentColor;
+        nativeBar.unselectedItemTintColor = [LGTHotConfig shared].unselectedTintColor;
         if (bar.subviews.lastObject != nativeBar) {
             [bar bringSubviewToFront:nativeBar];
         }
     }
 
-    nativeBar.frame = bar.bounds;
+    LGTHotConfig *cfg = [LGTHotConfig shared];
+    CGRect nbFrame = bar.bounds;
+    nbFrame.origin.y += cfg.barOffsetY;
+    nbFrame.size.height = MAX(nbFrame.size.height + cfg.barHeightDelta, 44.0);
+    nativeBar.frame = nbFrame;
 
     if (!objc_getAssociatedObject(bar, kLGTInitialSyncDoneKey)) {
         objc_setAssociatedObject(bar, kLGTInitialSyncDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1229,9 +1240,17 @@ static void LGT_ApplyFloatingTabBarToQKBottomBar(UIView *bar, UIStackView *tabSt
         }
     };
 
-    floatingBar.frame = bar.bounds;
+    LGTHotConfig *cfg = [LGTHotConfig shared];
+    CGRect fbFrame = bar.bounds;
+    fbFrame.origin.y += cfg.barOffsetY;
+    fbFrame.size.height = MAX(fbFrame.size.height + cfg.barHeightDelta, 44.0);
+    floatingBar.frame = fbFrame;
     [floatingBar applyGlassStyleClear:LGT_BoolConfig(LGTConfigUseClearStyleKey, NO)
                           interactive:LGT_BoolConfig(LGTConfigInteractiveKey, YES)];
+    [floatingBar applyPillHeight:cfg.floatingPillHeight
+                      sideMargin:cfg.floatingSideMargin
+                 bottomGapOffset:cfg.floatingBottomGapOffset
+                     accentColor:cfg.accentColor];
 
     if (tabStack && tabStack.arrangedSubviews.count > 0) {
         NSArray<UIView *> *arranged = tabStack.arrangedSubviews;
@@ -1255,6 +1274,25 @@ static void LGT_ApplyFloatingTabBarToQKBottomBar(UIView *bar, UIStackView *tabSt
     }
 }
 
+static void LGT_ApplyHotHideClassNames(UIView *bar) {
+    NSArray<NSString *> *names = [LGTHotConfig shared].hideClassNames;
+    if (names.count == 0 || !bar.superview) return;
+    for (UIView *sib in bar.superview.subviews) {
+        if (sib == bar ||
+            sib.tag == LGTGlassViewTag ||
+            sib.tag == LGTNativeTabBarTag ||
+            sib.tag == LGTFloatingTabBarTag) {
+            continue;
+        }
+        NSString *clsName = NSStringFromClass([sib class]);
+        if ([names containsObject:clsName]) {
+            LGT_SaveOriginalState(bar, sib);
+            sib.hidden = YES;
+            sib.alpha = 0.0;
+        }
+    }
+}
+
 void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
     if (!bar) return;
 
@@ -1272,6 +1310,9 @@ void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
     // 1. 宿主 bar 本身透明化，防止出现黑色实底
     LGT_MakeTransparent(bar, bar);
     bar.clipsToBounds = NO;
+
+    // 1b. 若 JSON 热配置指定了需要隐藏的同级视图类名，安全隐藏（可还原）
+    LGT_ApplyHotHideClassNames(bar);
 
     // 2. 按需把同级内容视图（含 Auto Layout 约束与 Frame）延伸到屏幕底部，让内容真正穿过玻璃底栏
     LGT_UpdateContentExtensionForBar(bar, LGT_BoolConfig(LGTConfigExtendContentKey, YES));

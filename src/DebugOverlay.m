@@ -1,6 +1,8 @@
 #import "DebugOverlay.h"
 #import "GlassNavBar.h"
 #import "AppBarHooks.h"
+#import "HotConfig.h"
+#import "HotScriptEngine.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -172,6 +174,143 @@ static NSString *LGT_SummarizeBarCandidates(UIView *root) {
         (void)action;
         [defaults setBool:!extendContent forKey:LGTConfigExtendContentKey];
         LGT_RefreshAllBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"⚡ 热更新 (JSON 配置 / JS 脚本)…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        void (^showResult)(NSString *, NSString *) = ^(NSString *title, NSString *body) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                           message:body
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"复制"
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction * _Nonnull a) {
+                (void)a;
+                [UIPasteboard generalPasteboard].string = body;
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
+                                                      style:UIAlertActionStyleCancel
+                                                    handler:nil]];
+            [topVC presentViewController:alert animated:YES completion:nil];
+        };
+
+        void (^promptURL)(NSString *, NSString *, void (^)(NSString *)) =
+        ^(NSString *title, NSString *defaultURL, void (^onConfirm)(NSString *)) {
+            UIAlertController *input = [UIAlertController alertControllerWithTitle:title
+                                                                           message:@"支持 https://（如 GitHub Gist / Raw）或局域网 http://（需宿主允许 ATS）"
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [input addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
+                tf.placeholder = @"https://.../config.json";
+                tf.text = defaultURL;
+                tf.keyboardType = UIKeyboardTypeURL;
+                tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+                tf.autocorrectionType = UITextAutocorrectionTypeNo;
+                tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+            }];
+            [input addAction:[UIAlertAction actionWithTitle:@"拉取并应用"
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction * _Nonnull a) {
+                (void)a;
+                NSString *urlStr = input.textFields.firstObject.text ?: @"";
+                if (onConfirm) onConfirm(urlStr);
+            }]];
+            [input addAction:[UIAlertAction actionWithTitle:@"取消"
+                                                      style:UIAlertActionStyleCancel
+                                                    handler:nil]];
+            [topVC presentViewController:input animated:YES completion:nil];
+        };
+
+        UIAlertController *hotSheet = [UIAlertController alertControllerWithTitle:@"热更新控制台（免重签）"
+                                                                          message:@"JSON 实时调参 · JavaScriptCore 实时执行脚本"
+                                                                   preferredStyle:UIAlertControllerStyleActionSheet];
+
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"从剪贴板应用 JSON 配置"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            NSString *clip = [UIPasteboard generalPasteboard].string ?: @"";
+            NSError *err = nil;
+            BOOL ok = [[LGTHotConfig shared] applyJSONString:clip error:&err];
+            showResult(ok ? @"JSON 已生效" : @"JSON 应用失败",
+                       ok ? @"配置已保存并立即刷新全部底栏。" : (err.localizedDescription ?: @"格式无效"));
+        }]];
+
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"从 URL 拉取 JSON 配置…"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            NSString *lastURL = [defaults stringForKey:LGTConfigHotConfigURLKey] ?: @"";
+            promptURL(@"拉取 JSON 热配置", lastURL, ^(NSString *urlStr) {
+                [[LGTHotConfig shared] fetchJSONFromURLString:urlStr completion:^(BOOL ok, NSString *msg) {
+                    showResult(ok ? @"JSON 已生效" : @"拉取失败", msg);
+                }];
+            });
+        }]];
+
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"复制当前 JSON 配置模板"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            NSString *json = [[LGTHotConfig shared] currentJSONString];
+            [UIPasteboard generalPasteboard].string = json;
+            showResult(@"已复制到剪贴板", json);
+        }]];
+
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"重置 JSON 热配置为默认"
+                                                     style:UIAlertActionStyleDestructive
+                                                   handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            [[LGTHotConfig shared] resetToDefaults];
+            showResult(@"已重置", @"所有热配置参数已恢复默认值。");
+        }]];
+
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"执行剪贴板 JS 脚本 (JavaScriptCore)"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            NSString *script = [UIPasteboard generalPasteboard].string ?: @"";
+            [[LGTHotScriptEngine shared] executeScript:script completion:^(BOOL ok, NSString *output) {
+                showResult(ok ? @"JS 执行成功" : @"JS 执行出错", output);
+            }];
+        }]];
+
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"从 URL 拉取并执行 JS 脚本…"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            NSString *lastURL = [defaults stringForKey:LGTConfigHotScriptURLKey] ?: @"";
+            promptURL(@"拉取 JS 热调试脚本", lastURL, ^(NSString *urlStr) {
+                [[LGTHotScriptEngine shared] fetchAndExecuteFromURLString:urlStr completion:^(BOOL ok, NSString *output) {
+                    showResult(ok ? @"JS 执行成功" : @"JS 执行出错", output);
+                }];
+            });
+        }]];
+
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"一键探测 FlutterView / 通道信息"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            showResult(@"Flutter 运行时探测", [[LGTHotScriptEngine shared] inspectFlutterReport]);
+        }]];
+
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"复制 JS 示例脚本"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            NSString *sample = [LGTHotScriptEngine sampleScript];
+            [UIPasteboard generalPasteboard].string = sample;
+            showResult(@"示例脚本已复制", sample);
+        }]];
+
+        [hotSheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        if (hotSheet.popoverPresentationController) {
+            hotSheet.popoverPresentationController.sourceView = window;
+            hotSheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(window.bounds),
+                                                                           CGRectGetMidY(window.bounds), 1, 1);
+        }
+        [topVC presentViewController:hotSheet animated:YES completion:nil];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:(customEnabled ? @"关闭其余自定义栏实验玻璃" : @"开启其余自定义栏实验玻璃")

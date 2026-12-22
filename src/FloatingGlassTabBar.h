@@ -20,6 +20,10 @@ typedef void (^LGTFloatingTabSelectBlock)(NSInteger index);
 - (void)setBadgeVisible:(BOOL)visible atIndex:(NSInteger)index;
 - (void)setSelectedIndex:(NSInteger)index animated:(BOOL)animated notify:(BOOL)notify;
 - (void)applyGlassStyleClear:(BOOL)useClear interactive:(BOOL)interactive;
+- (void)applyPillHeight:(CGFloat)pillHeight
+             sideMargin:(CGFloat)sideMargin
+        bottomGapOffset:(CGFloat)bottomGapOffset
+            accentColor:(nullable UIColor *)accentColor;
 
 @end
 

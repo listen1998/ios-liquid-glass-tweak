@@ -3,6 +3,7 @@
 #import "GlassNavBar.h"
 #import "AppBarHooks.h"
 #import "DebugOverlay.h"
+#import "HotConfig.h"
 
 static void (*orig_tabBar_layoutSubviews)(UITabBar *, SEL) = NULL;
 static void (*orig_navBar_layoutSubviews)(UINavigationBar *, SEL) = NULL;
@@ -53,6 +54,17 @@ static void LiquidGlassTweakInit(void) {
                         NSLog(@"[LiquidGlassTweak] Loaded. UIGlassEffect available: %@",
                               LGT_IsNativeLiquidGlassAvailable() ? @"YES" : @"NO");
                         LGT_InstallDebugOverlay();
+
+                        LGTHotConfig *cfg = [LGTHotConfig shared];
+                        NSString *urlStr = [[NSUserDefaults standardUserDefaults] stringForKey:LGTConfigHotConfigURLKey];
+                        if (cfg.autoLoadURLOnLaunch && urlStr.length > 0) {
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                                           dispatch_get_main_queue(), ^{
+                                [cfg fetchJSONFromURLString:urlStr completion:^(BOOL ok, NSString *msg) {
+                                    NSLog(@"[LiquidGlassTweak] Auto hot config (%@): %@", ok ? @"OK" : @"FAIL", msg);
+                                }];
+                            });
+                        }
                     }];
     }
 }

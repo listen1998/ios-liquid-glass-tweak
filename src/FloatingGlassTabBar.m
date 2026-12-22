@@ -14,6 +14,7 @@ static const CGFloat kLGTFloatingSideMargin = 18.0;
 @property (nonatomic, copy) NSString *selectedSymbol;
 @property (nonatomic, strong, nullable) UIImage *customNormalImage;
 @property (nonatomic, strong, nullable) UIImage *customSelectedImage;
+@property (nonatomic, strong, nullable) UIColor *accentColor;
 @property (nonatomic, assign) BOOL selected;
 @end
 
@@ -62,9 +63,10 @@ static const CGFloat kLGTFloatingSideMargin = 18.0;
 }
 
 - (void)updateAppearance {
-    UIColor *accent = [UIColor colorWithRed:13.0/255.0 green:83.0/255.0 blue:1.0 alpha:1.0];
+    UIColor *accent = _accentColor ?: [UIColor colorWithRed:13.0/255.0 green:83.0/255.0 blue:1.0 alpha:1.0];
     UIColor *inactive = [[UIColor labelColor] colorWithAlphaComponent:0.78];
     UIColor *tint = _selected ? accent : inactive;
+    _badgeDot.backgroundColor = accent;
 
     UIImage *img = _selected ? (_customSelectedImage ?: _customNormalImage)
                              : (_customNormalImage ?: _customSelectedImage);
@@ -110,6 +112,10 @@ static const CGFloat kLGTFloatingSideMargin = 18.0;
 @property (nonatomic, assign) BOOL lastClear;
 @property (nonatomic, assign) BOOL lastInteractive;
 @property (nonatomic, assign) BOOL lastReduceTrans;
+@property (nonatomic, assign) CGFloat pillHeight;
+@property (nonatomic, assign) CGFloat sideMargin;
+@property (nonatomic, assign) CGFloat bottomGapOffset;
+@property (nonatomic, strong, nullable) UIColor *accentColor;
 @property (nonatomic, strong) UISelectionFeedbackGenerator *feedback;
 @end
 
@@ -194,6 +200,9 @@ static UIColor *LGT_AdaptiveRimColor(void) {
         _lastClear = NO;
         _lastInteractive = YES;
         _lastReduceTrans = UIAccessibilityIsReduceTransparencyEnabled();
+        _pillHeight = kLGTFloatingPillHeight;
+        _sideMargin = kLGTFloatingSideMargin;
+        _bottomGapOffset = 0.0;
         _feedback = [[UISelectionFeedbackGenerator alloc] init];
 
         _pillContainer = [[UIView alloc] init];
@@ -265,6 +274,28 @@ static UIColor *LGT_AdaptiveRimColor(void) {
     _glassView.effect = LGT_MakeFloatingEffect(useClear, interactive);
 }
 
+- (void)applyPillHeight:(CGFloat)pillHeight
+             sideMargin:(CGFloat)sideMargin
+        bottomGapOffset:(CGFloat)bottomGapOffset
+            accentColor:(nullable UIColor *)accentColor {
+    BOOL layoutChanged = (fabs(_pillHeight - pillHeight) > 0.25 ||
+                          fabs(_sideMargin - sideMargin) > 0.25 ||
+                          fabs(_bottomGapOffset - bottomGapOffset) > 0.25);
+    _pillHeight = pillHeight;
+    _sideMargin = sideMargin;
+    _bottomGapOffset = bottomGapOffset;
+    if (accentColor && ![_accentColor isEqual:accentColor]) {
+        _accentColor = accentColor;
+        for (LGTFloatingTabItemView *item in _itemViews) {
+            item.accentColor = accentColor;
+            [item updateAppearance];
+        }
+    }
+    if (layoutChanged) {
+        [self setNeedsLayout];
+    }
+}
+
 - (void)configureWithTitles:(NSArray<NSString *> *)titles {
     if (titles.count == 0) return;
     if (_titles && [_titles isEqualToArray:titles] && _itemViews.count == titles.count) {
@@ -284,7 +315,9 @@ static UIColor *LGT_AdaptiveRimColor(void) {
         LGTFloatingTabItemView *item = [[LGTFloatingTabItemView alloc] initWithTitle:titles[i]
                                                                         normalSymbol:normal
                                                                       selectedSymbol:selected];
+        item.accentColor = _accentColor;
         item.selected = ((NSInteger)i == _selectedIndex);
+        [item updateAppearance];
         [_itemsContainer addSubview:item];
         [_itemViews addObject:item];
     }
@@ -450,12 +483,14 @@ static UIColor *LGT_AdaptiveRimColor(void) {
 
     CGFloat safeBottom = self.safeAreaInsets.bottom;
     if (safeBottom <= 0 && self.window) safeBottom = self.window.safeAreaInsets.bottom;
-    CGFloat bottomGap = MAX(safeBottom - 10.0, 12.0);
-    CGFloat pillW = MAX(w - kLGTFloatingSideMargin * 2.0, 0.0);
-    CGFloat pillY = h - bottomGap - kLGTFloatingPillHeight;
+    CGFloat bottomGap = MAX(safeBottom - 10.0 + _bottomGapOffset, 4.0);
+    CGFloat side = MAX(_sideMargin, 6.0);
+    CGFloat pillH = MAX(_pillHeight, 48.0);
+    CGFloat pillW = MAX(w - side * 2.0, 0.0);
+    CGFloat pillY = h - bottomGap - pillH;
     if (pillY < 0.0) pillY = 0.0;
 
-    _pillContainer.frame = CGRectMake(kLGTFloatingSideMargin, pillY, pillW, kLGTFloatingPillHeight);
+    _pillContainer.frame = CGRectMake(side, pillY, pillW, pillH);
     CGRect pb = _pillContainer.bounds;
     CGFloat radius = pb.size.height * 0.5;
 
