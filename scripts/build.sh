@@ -35,12 +35,8 @@ fi
 
 SOURCES=(
   "${ROOT_DIR}/src/SwizzleHelper.m"
-  "${ROOT_DIR}/src/HotConfig.m"
-  "${ROOT_DIR}/src/FloatingGlassTabBar.m"
   "${ROOT_DIR}/src/GlassNavBar.m"
   "${ROOT_DIR}/src/AppBarHooks.m"
-  "${ROOT_DIR}/src/HotScriptEngine.m"
-  "${ROOT_DIR}/src/DebugOverlay.m"
   "${ROOT_DIR}/src/Tweak.m"
 )
 
@@ -56,7 +52,6 @@ xcrun -sdk iphoneos clang -dynamiclib \
   -framework UIKit \
   -framework CoreGraphics \
   -framework QuartzCore \
-  -framework JavaScriptCore \
   -install_name "@rpath/${TWEAK_NAME}.dylib" \
   -o "${OUT_DYLIB}" \
   "${SOURCES[@]}"
