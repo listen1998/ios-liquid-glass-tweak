@@ -22,6 +22,10 @@ static void (*gOrigFloatingBallSetHidden)(UIButton *, SEL, BOOL) = NULL;
 static NSInteger gFloatingBallGeomDepth = 0;
 
 static void (*gOrigTableViewLayout)(UITableView *, SEL) = NULL;
+static void (*gOrigFlutterViewTouchesBegan)(UIView *, SEL, NSSet<UITouch *> *, UIEvent *) = NULL;
+static void (*gOrigFlutterViewTouchesMoved)(UIView *, SEL, NSSet<UITouch *> *, UIEvent *) = NULL;
+static void (*gOrigFlutterViewTouchesEnded)(UIView *, SEL, NSSet<UITouch *> *, UIEvent *) = NULL;
+static void (*gOrigFlutterViewTouchesCancelled)(UIView *, SEL, NSSet<UITouch *> *, UIEvent *) = NULL;
 
 static void (*gOrigHomeVCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
 static void (*gOrigTabVCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
@@ -198,6 +202,34 @@ static void hook_floatingBall_setHidden(UIButton *self, SEL _cmd, BOOL hidden) {
         gOrigFloatingBallSetHidden(self, _cmd, hidden);
     }
     LGT_HandleFloatingPlusVisibilityChanged(self, LGT_FindAncestorQKBottomBar(self));
+}
+
+static void hook_flutterView_touchesBegan(UIView *self, SEL _cmd, NSSet<UITouch *> *touches, UIEvent *event) {
+    if (gOrigFlutterViewTouchesBegan) {
+        gOrigFlutterViewTouchesBegan(self, _cmd, touches, event);
+    }
+    LGT_HandleFlutterViewTouches(self, LGT_FindAncestorQKBottomBar(self), touches, 0);
+}
+
+static void hook_flutterView_touchesMoved(UIView *self, SEL _cmd, NSSet<UITouch *> *touches, UIEvent *event) {
+    if (gOrigFlutterViewTouchesMoved) {
+        gOrigFlutterViewTouchesMoved(self, _cmd, touches, event);
+    }
+    LGT_HandleFlutterViewTouches(self, LGT_FindAncestorQKBottomBar(self), touches, 1);
+}
+
+static void hook_flutterView_touchesEnded(UIView *self, SEL _cmd, NSSet<UITouch *> *touches, UIEvent *event) {
+    if (gOrigFlutterViewTouchesEnded) {
+        gOrigFlutterViewTouchesEnded(self, _cmd, touches, event);
+    }
+    LGT_HandleFlutterViewTouches(self, LGT_FindAncestorQKBottomBar(self), touches, 2);
+}
+
+static void hook_flutterView_touchesCancelled(UIView *self, SEL _cmd, NSSet<UITouch *> *touches, UIEvent *event) {
+    if (gOrigFlutterViewTouchesCancelled) {
+        gOrigFlutterViewTouchesCancelled(self, _cmd, touches, event);
+    }
+    LGT_HandleFlutterViewTouches(self, LGT_FindAncestorQKBottomBar(self), touches, 2);
 }
 
 static void hook_tableView_layoutSubviews(UITableView *self, SEL _cmd) {
@@ -444,6 +476,41 @@ void LGT_InstallAppBarHooks(void) {
                                       (IMP)hook_flutterExVC_viewDidAppear,
                                       &origAppear)) {
             gOrigFlutterExVCViewDidAppear = (void (*)(UIViewController *, SEL, BOOL))origAppear;
+        }
+    }
+
+    Class flutterViewCls = NSClassFromString(@"FlutterView");
+    if (flutterViewCls) {
+        IMP origBegan = NULL;
+        if (LGT_SwizzleInstanceMethod(flutterViewCls,
+                                      @selector(touchesBegan:withEvent:),
+                                      (IMP)hook_flutterView_touchesBegan,
+                                      &origBegan)) {
+            gOrigFlutterViewTouchesBegan = (void (*)(UIView *, SEL, NSSet<UITouch *> *, UIEvent *))origBegan;
+        }
+
+        IMP origMoved = NULL;
+        if (LGT_SwizzleInstanceMethod(flutterViewCls,
+                                      @selector(touchesMoved:withEvent:),
+                                      (IMP)hook_flutterView_touchesMoved,
+                                      &origMoved)) {
+            gOrigFlutterViewTouchesMoved = (void (*)(UIView *, SEL, NSSet<UITouch *> *, UIEvent *))origMoved;
+        }
+
+        IMP origEnded = NULL;
+        if (LGT_SwizzleInstanceMethod(flutterViewCls,
+                                      @selector(touchesEnded:withEvent:),
+                                      (IMP)hook_flutterView_touchesEnded,
+                                      &origEnded)) {
+            gOrigFlutterViewTouchesEnded = (void (*)(UIView *, SEL, NSSet<UITouch *> *, UIEvent *))origEnded;
+        }
+
+        IMP origCancelled = NULL;
+        if (LGT_SwizzleInstanceMethod(flutterViewCls,
+                                      @selector(touchesCancelled:withEvent:),
+                                      (IMP)hook_flutterView_touchesCancelled,
+                                      &origCancelled)) {
+            gOrigFlutterViewTouchesCancelled = (void (*)(UIView *, SEL, NSSet<UITouch *> *, UIEvent *))origCancelled;
         }
     }
 }

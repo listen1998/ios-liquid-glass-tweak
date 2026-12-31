@@ -57,4 +57,7 @@ UIButton * _Nullable LGT_CollapsedPlusButtonForQKBottomBar(UIView *bar);
 /// 根据首页主滚动视图滑动方向与偏移量，联动收起/展开液态玻璃底栏与「+」号按钮。
 void LGT_HandleHomeScrollViewDidScroll(UIView *bar, UIScrollView *scrollView);
 
+/// 处理文件页 FlutterView 垂直拖拽手势（phase: 0=began, 1=moved, 2=ended/cancelled），同步收起/展开底栏与「+」号。
+void LGT_HandleFlutterViewTouches(UIView *flutterView, UIView * _Nullable bar, NSSet<UITouch *> *touches, NSInteger phase);
+
 NS_ASSUME_NONNULL_END
