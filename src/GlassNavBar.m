@@ -15,6 +15,7 @@ static const void *kLGTPlusGlassViewKey = &kLGTPlusGlassViewKey;
 static const void *kLGTPlusIconViewKey = &kLGTPlusIconViewKey;
 static const void *kLGTPlusStyleKey = &kLGTPlusStyleKey;
 static const void *kLGTCollapsedPillKey = &kLGTCollapsedPillKey;
+static const void *kLGTCollapsedPillSelViewKey = &kLGTCollapsedPillSelViewKey;
 static const void *kLGTCollapsedPillIconKey = &kLGTCollapsedPillIconKey;
 static const void *kLGTCollapsedPillTitleKey = &kLGTCollapsedPillTitleKey;
 static const void *kLGTCollapsedPillStyleKey = &kLGTCollapsedPillStyleKey;
@@ -23,6 +24,7 @@ static const void *kLGTCollapsedPlusKey = &kLGTCollapsedPlusKey;
 static const void *kLGTCollapsedPlusHandlerKey = &kLGTCollapsedPlusHandlerKey;
 static const void *kLGTBarCollapsedKey = &kLGTBarCollapsedKey;
 static const void *kLGTCachedPlatterRectKey = &kLGTCachedPlatterRectKey;
+static const void *kLGTCachedSlotMetricsKey = &kLGTCachedSlotMetricsKey;
 static const void *kLGTScrollCollapseStateKey = &kLGTScrollCollapseStateKey;
 static const void *kLGTHomeScrollBoxKey = &kLGTHomeScrollBoxKey;
 static const void *kLGTInCollapseAnimKey = &kLGTInCollapseAnimKey;
@@ -676,9 +678,9 @@ static void LGT_CollectVisibleIconImageViews(UIView *view,
 
 static BOOL LGT_IsImageMostlyMonochrome(UIImage *image) {
     CGImageRef cgImg = image.CGImage;
-    if (!cgImg) return YES;
+    if (!cgImg) return NO;
 
-    enum { kLGTMonoSampleDim = 12 };
+    enum { kLGTMonoSampleDim = 24 };
     uint8_t pixels[kLGTMonoSampleDim * kLGTMonoSampleDim * 4];
     memset(pixels, 0, sizeof(pixels));
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
@@ -693,6 +695,12 @@ static BOOL LGT_IsImageMostlyMonochrome(UIImage *image) {
 
     NSUInteger visible = 0;
     NSUInteger colorful = 0;
+    NSUInteger coreOpaque = 0;
+    NSUInteger brightCore = 0;
+    NSUInteger darkCore = 0;
+    CGFloat minCoreLum = 1.0;
+    CGFloat maxCoreLum = 0.0;
+
     for (size_t i = 0; i < kLGTMonoSampleDim * kLGTMonoSampleDim; i++) {
         uint8_t r = pixels[i * 4 + 0];
         uint8_t g = pixels[i * 4 + 1];
@@ -700,12 +708,47 @@ static BOOL LGT_IsImageMostlyMonochrome(UIImage *image) {
         uint8_t a = pixels[i * 4 + 3];
         if (a < 32) continue;
         visible++;
-        uint8_t mx = MAX(r, MAX(g, b));
-        uint8_t mn = MIN(r, MIN(g, b));
-        if ((mx - mn) > 42) colorful++;
+
+        CGFloat af = (CGFloat)a / 255.0;
+        CGFloat rf = MIN(((CGFloat)r / 255.0) / af, 1.0);
+        CGFloat gf = MIN(((CGFloat)g / 255.0) / af, 1.0);
+        CGFloat bf = MIN(((CGFloat)b / 255.0) / af, 1.0);
+        CGFloat mx = MAX(rf, MAX(gf, bf));
+        CGFloat mn = MIN(rf, MIN(gf, bf));
+        if ((mx - mn) > (42.0 / 255.0)) {
+            colorful++;
+        }
+
+        if (a >= 160) {
+            coreOpaque++;
+            CGFloat lum = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+            if (lum < minCoreLum) minCoreLum = lum;
+            if (lum > maxCoreLum) maxCoreLum = lum;
+            if (lum >= 0.68) brightCore++;
+            if (lum <= 0.42) darkCore++;
+        }
     }
     if (visible == 0) return YES;
-    return ((CGFloat)colorful / (CGFloat)visible) < 0.18;
+    if (((CGFloat)colorful / (CGFloat)visible) >= 0.18) {
+        return NO;
+    }
+
+    if (coreOpaque > 0) {
+        CGFloat totalPixels = (CGFloat)(kLGTMonoSampleDim * kLGTMonoSampleDim);
+        CGFloat opaqueRatio = (CGFloat)coreOpaque / totalPixels;
+        CGFloat lumSpan = maxCoreLum - minCoreLum;
+        CGFloat brightShare = (CGFloat)brightCore / (CGFloat)coreOpaque;
+        CGFloat darkShare = (CGFloat)darkCore / (CGFloat)coreOpaque;
+
+        if (lumSpan >= 0.22 && brightShare >= 0.05 && darkShare >= 0.05) {
+            return NO;
+        }
+        if (opaqueRatio >= 0.48 && lumSpan >= 0.14) {
+            return NO;
+        }
+    }
+
+    return YES;
 }
 
 static BOOL LGT_ImageViewLooksLikeClippedAvatar(UIImageView *iv) {
@@ -731,7 +774,9 @@ static CGRect LGT_RectForImageContentMode(CGSize srcSize, CGRect destRect, UIVie
                       drawSize.height);
 }
 
-static UIImage *LGT_RenderCompositeTabIcon(UIView *itemView, NSArray<UIImageView *> *iconViews) {
+static UIImage *LGT_RenderCompositeTabIcon(UIView *itemView,
+                                           NSArray<UIImageView *> *iconViews,
+                                           UITraitCollection * _Nullable traits) {
     if (iconViews.count == 0) return nil;
 
     CGRect unionRect = CGRectNull;
@@ -760,45 +805,67 @@ static UIImage *LGT_RenderCompositeTabIcon(UIView *itemView, NSArray<UIImageView
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(canvasSide, canvasSide)
                                                                                format:fmt];
     UIImage *rendered = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
-        CGContextRef cgCtx = ctx.CGContext;
-        for (NSUInteger i = 0; i < iconViews.count; i++) {
-            UIImageView *iv = iconViews[i];
-            CGRect srcRect = [frames[i] CGRectValue];
-            CGRect dstRect = CGRectMake(canvasSide * 0.5 + (srcRect.origin.x - centerX) * scale,
-                                        canvasSide * 0.5 + (srcRect.origin.y - centerY) * scale,
-                                        srcRect.size.width * scale,
-                                        srcRect.size.height * scale);
+        void (^drawWork)(void) = ^{
+            CGContextRef cgCtx = ctx.CGContext;
+            for (NSUInteger i = 0; i < iconViews.count; i++) {
+                UIImageView *iv = iconViews[i];
+                CGRect srcRect = [frames[i] CGRectValue];
+                CGRect dstRect = CGRectMake(canvasSide * 0.5 + (srcRect.origin.x - centerX) * scale,
+                                            canvasSide * 0.5 + (srcRect.origin.y - centerY) * scale,
+                                            srcRect.size.width * scale,
+                                            srcRect.size.height * scale);
 
-            CGContextSaveGState(cgCtx);
-            if (iv.clipsToBounds || iv.layer.masksToBounds) {
-                CGFloat r = iv.layer.cornerRadius * scale;
-                CGFloat maxR = MIN(dstRect.size.width, dstRect.size.height) * 0.5;
-                if (r <= 0.5 && LGT_ImageViewLooksLikeClippedAvatar(iv)) {
-                    r = maxR;
-                }
-                if (r > 0.5) {
-                    [[UIBezierPath bezierPathWithRoundedRect:dstRect cornerRadius:MIN(r, maxR)] addClip];
-                } else {
+                CGContextSaveGState(cgCtx);
+                if (iv.clipsToBounds || iv.layer.masksToBounds) {
+                    CGFloat r = iv.layer.cornerRadius * scale;
+                    CGFloat maxR = MIN(dstRect.size.width, dstRect.size.height) * 0.5;
+                    if (r <= 0.5 && LGT_ImageViewLooksLikeClippedAvatar(iv)) {
+                        r = maxR;
+                    }
+                    if (r > 0.5) {
+                        [[UIBezierPath bezierPathWithRoundedRect:dstRect cornerRadius:MIN(r, maxR)] addClip];
+                    } else {
+                        CGContextClipToRect(cgCtx, dstRect);
+                    }
+                } else if (iv.contentMode == UIViewContentModeScaleAspectFill) {
                     CGContextClipToRect(cgCtx, dstRect);
                 }
-            } else if (iv.contentMode == UIViewContentModeScaleAspectFill) {
-                CGContextClipToRect(cgCtx, dstRect);
-            }
 
-            [iv.image drawInRect:LGT_RectForImageContentMode(iv.image.size, dstRect, iv.contentMode)];
-            CGContextRestoreGState(cgCtx);
+                UIImage *drawImg = iv.image;
+                if (drawImg.imageAsset && traits) {
+                    UIImage *traitImg = [drawImg.imageAsset imageWithTraitCollection:traits];
+                    if (traitImg) drawImg = traitImg;
+                }
+                [drawImg drawInRect:LGT_RectForImageContentMode(drawImg.size, dstRect, iv.contentMode)];
+                CGContextRestoreGState(cgCtx);
+            }
+        };
+        if (traits) {
+            [traits performAsCurrentTraitCollection:drawWork];
+        } else {
+            drawWork();
         }
     }];
 
     return [rendered imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
-static UIImage *LGT_NormalizeTabIcon(UIImage *source, BOOL forceTemplate) {
+static UIImage *LGT_NormalizeTabIcon(UIImage *source,
+                                     BOOL forceTemplate,
+                                     UITraitCollection * _Nullable traits) {
     if (!source) return nil;
-    CGSize target = CGSizeMake(24.0, 24.0);
-    if (source.size.width <= 0.1 || source.size.height <= 0.1) return nil;
+    UIImage *resolvedSource = source;
+    if (source.imageAsset && traits) {
+        UIImage *traitImg = [source.imageAsset imageWithTraitCollection:traits];
+        if (traitImg) {
+            resolvedSource = traitImg;
+        }
+    }
 
-    CGRect drawRect = LGT_RectForImageContentMode(source.size, CGRectMake(0, 0, target.width, target.height),
+    CGSize target = CGSizeMake(24.0, 24.0);
+    if (resolvedSource.size.width <= 0.1 || resolvedSource.size.height <= 0.1) return nil;
+
+    CGRect drawRect = LGT_RectForImageContentMode(resolvedSource.size, CGRectMake(0, 0, target.width, target.height),
                                                   UIViewContentModeScaleAspectFit);
 
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
@@ -806,17 +873,24 @@ static UIImage *LGT_NormalizeTabIcon(UIImage *source, BOOL forceTemplate) {
     fmt.scale = 0.0;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target format:fmt];
     UIImage *rendered = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull __unused ctx) {
-        [source drawInRect:drawRect];
+        if (traits) {
+            [traits performAsCurrentTraitCollection:^{
+                [resolvedSource drawInRect:drawRect];
+            }];
+        } else {
+            [resolvedSource drawInRect:drawRect];
+        }
     }];
 
     BOOL useTemplate = forceTemplate ||
                        source.renderingMode == UIImageRenderingModeAlwaysTemplate ||
-                       LGT_IsImageMostlyMonochrome(source);
+                       resolvedSource.renderingMode == UIImageRenderingModeAlwaysTemplate ||
+                       LGT_IsImageMostlyMonochrome(rendered);
     return [rendered imageWithRenderingMode:(useTemplate ? UIImageRenderingModeAlwaysTemplate : UIImageRenderingModeAlwaysOriginal)];
 }
 
-static NSString *LGT_SignatureForIconViews(NSArray<UIImageView *> *iconViews) {
-    NSMutableString *sig = [NSMutableString string];
+static NSString *LGT_SignatureForIconViews(NSArray<UIImageView *> *iconViews, UIUserInterfaceStyle uiStyle) {
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"style=%ld;", (long)uiStyle];
     for (UIImageView *iv in iconViews) {
         [sig appendFormat:@"%p|%.1f|%.1f|%d|%.1f;",
          (__bridge const void *)iv.image,
@@ -845,6 +919,9 @@ static void LGT_UpdateCachedIconsForTab(UIView *hostBar,
         cache[@(index)] = entry;
     }
 
+    UITraitCollection *traits = hostBar.traitCollection;
+    UIUserInterfaceStyle uiStyle = traits ? traits.userInterfaceStyle : UIUserInterfaceStyleUnspecified;
+
     Class tipsCls = NSClassFromString(@"QKCloudHomeBottomItemTipsView");
     NSMutableArray<UIImageView *> *iconViews = [NSMutableArray array];
     LGT_CollectVisibleIconImageViews(itemView, itemView, tipsCls, iconViews);
@@ -859,10 +936,10 @@ static void LGT_UpdateCachedIconsForTab(UIView *hostBar,
         }
 
         if (iconViews.count > 1 || hasAvatar) {
-            NSString *sig = LGT_SignatureForIconViews(iconViews);
+            NSString *sig = LGT_SignatureForIconViews(iconViews, uiStyle);
             NSString *sigKey = isSelected ? @"compSigSelected" : @"compSigNormal";
             if (![entry[sigKey] isEqualToString:sig]) {
-                UIImage *comp = LGT_RenderCompositeTabIcon(itemView, iconViews);
+                UIImage *comp = LGT_RenderCompositeTabIcon(itemView, iconViews, traits);
                 if (comp) {
                     entry[sigKey] = sig;
                     entry[@"normNormal"] = comp;
@@ -872,13 +949,25 @@ static void LGT_UpdateCachedIconsForTab(UIView *hostBar,
         } else {
             UIImageView *iv = iconViews.firstObject;
             UIImage *raw = iv.image;
-            NSString *rawKey = isSelected ? @"rawSelected" : @"rawNormal";
+            UIImage *resolvedRaw = raw;
+            if (raw.imageAsset && traits) {
+                UIImage *traitImg = [raw.imageAsset imageWithTraitCollection:traits];
+                if (traitImg) resolvedRaw = traitImg;
+            }
+            NSString *token = raw
+                ? [NSString stringWithFormat:@"%p_%p_%ld",
+                   (__bridge const void *)raw,
+                   (const void *)resolvedRaw.CGImage,
+                   (long)uiStyle]
+                : nil;
+            NSString *tokKey = isSelected ? @"tokSelected" : @"tokNormal";
             NSString *normKey = isSelected ? @"normSelected" : @"normNormal";
-            if (entry[rawKey] != raw) {
-                BOOL templateHint = (raw.renderingMode == UIImageRenderingModeAlwaysTemplate);
-                UIImage *norm = LGT_NormalizeTabIcon(raw, templateHint);
+            if (token && ![entry[tokKey] isEqualToString:token]) {
+                BOOL templateHint = (raw.renderingMode == UIImageRenderingModeAlwaysTemplate ||
+                                     resolvedRaw.renderingMode == UIImageRenderingModeAlwaysTemplate);
+                UIImage *norm = LGT_NormalizeTabIcon(raw, templateHint, traits);
                 if (norm) {
-                    entry[rawKey] = raw;
+                    entry[tokKey] = token;
                     entry[normKey] = norm;
                 }
             }
@@ -1088,13 +1177,12 @@ void LGT_ApplyLiquidGlassToFloatingPlusButton(UIButton *button) {
     }
 
     UIColor *plusBgColor = [UIColor colorWithRed:38.0/255.0 green:81.0/255.0 blue:245.0/255.0 alpha:1.0];
-    UIColor *effectTint = [plusBgColor colorWithAlphaComponent:0.96];
-    UIColor *overlayTint = [plusBgColor colorWithAlphaComponent:0.30];
+    UIColor *effectTint = [plusBgColor colorWithAlphaComponent:0.68];
     UIColor *fgColor = [UIColor whiteColor];
 
     BOOL reduce = UIAccessibilityIsReduceTransparencyEnabled();
     UIUserInterfaceStyle styleTrait = button.traitCollection.userInterfaceStyle;
-    NSString *styleKey = [NSString stringWithFormat:@"%@_2651F5_%ld",
+    NSString *styleKey = [NSString stringWithFormat:@"%@_2651F5_glass68_%ld",
                           reduce ? @"reduce" : @"glass",
                           (long)styleTrait];
 
@@ -1139,9 +1227,9 @@ void LGT_ApplyLiquidGlassToFloatingPlusButton(UIButton *button) {
     glassView.backgroundColor = nil;
     glassView.layer.backgroundColor = NULL;
     if (reduce || !LGT_IsNativeLiquidGlassAvailable()) {
-        glassView.contentView.backgroundColor = [plusBgColor colorWithAlphaComponent:0.94];
+        glassView.contentView.backgroundColor = [plusBgColor colorWithAlphaComponent:0.92];
     } else {
-        glassView.contentView.backgroundColor = overlayTint;
+        glassView.contentView.backgroundColor = nil;
     }
 
     CGFloat side = LGT_FloatingPlusCircleSide(button);
@@ -1246,6 +1334,201 @@ static CGRect LGT_PlatterRectInHostBar(UITabBar * _Nullable nativeBar, UIView *h
     CGFloat pillH = MIN(MAX(barH - bottomPad - 4.0, 54.0), 62.0);
     CGFloat pillY = MAX(barH - bottomPad - pillH, 4.0);
     return CGRectMake(20.0, pillY, MAX(barW - 40.0, 120.0), pillH);
+}
+
+@interface LGTTabSlotMetric : NSObject
+@property (nonatomic, assign) CGFloat slotCenterX;
+@property (nonatomic, assign) CGFloat slotWidth;
+@property (nonatomic, assign) CGPoint iconCenter;
+@property (nonatomic, assign) CGSize iconSize;
+@property (nonatomic, assign) BOOL hasIcon;
+@property (nonatomic, assign) CGPoint labelCenter;
+@property (nonatomic, assign) CGSize labelSize;
+@property (nonatomic, assign) BOOL hasLabel;
+@end
+
+@implementation LGTTabSlotMetric
+@end
+
+@interface LGTNativeTabBarMetrics : NSObject
+@property (nonatomic, assign) CGSize platterSize;
+@property (nonatomic, assign) CGSize selectionSize;
+@property (nonatomic, assign) CGFloat selectionMidY;
+@property (nonatomic, strong) NSArray<LGTTabSlotMetric *> *slots;
+@end
+
+@implementation LGTNativeTabBarMetrics
+@end
+
+static BOOL LGT_ViewHasDescendantImageAndLabel(UIView *view) {
+    BOOL hasImg = NO;
+    BOOL hasLbl = NO;
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:view];
+    NSUInteger n = 0;
+    while (q.count > 0 && n < 24) {
+        UIView *v = q.firstObject;
+        [q removeObjectAtIndex:0];
+        n++;
+        if (v != view && (v.hidden || v.alpha <= 0.05)) continue;
+        if ([v isKindOfClass:[UIImageView class]] && ((UIImageView *)v).image != nil) {
+            hasImg = YES;
+        } else if ([v isKindOfClass:[UILabel class]] && ((UILabel *)v).text.length > 0) {
+            hasLbl = YES;
+        }
+        if (hasImg && hasLbl) return YES;
+        [q addObjectsFromArray:v.subviews];
+    }
+    return NO;
+}
+
+static void LGT_CaptureNativeTabSlotMetrics(UITabBar * _Nullable nativeBar, UIView * _Nullable hostBar, CGRect platterRect) {
+    if (!nativeBar || !hostBar ||
+        nativeBar.hidden || nativeBar.alpha <= 0.5 ||
+        !CGAffineTransformIsIdentity(nativeBar.transform) ||
+        nativeBar.bounds.size.width <= 40.0 ||
+        nativeBar.items.count == 0 ||
+        platterRect.size.width < 120.0 ||
+        platterRect.size.height < 40.0) {
+        return;
+    }
+
+    NSUInteger itemCount = nativeBar.items.count;
+    CGFloat approxSlotW = platterRect.size.width / (CGFloat)itemCount;
+
+    NSMutableArray<UIView *> *buttonViews = [NSMutableArray array];
+    NSMutableArray<NSValue *> *buttonRects = [NSMutableArray array];
+    BOOL hasSelRect = NO;
+    CGRect selRect = CGRectZero;
+
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithArray:nativeBar.subviews];
+    NSUInteger inspected = 0;
+    while (q.count > 0 && inspected < 96) {
+        UIView *sub = q.firstObject;
+        [q removeObjectAtIndex:0];
+        inspected++;
+        if (sub.hidden || sub.alpha <= 0.05) continue;
+
+        NSString *clsName = NSStringFromClass([sub class]);
+        CGRect r = [sub convertRect:sub.bounds toView:hostBar];
+        BOOL insidePlatterX = (r.origin.x >= platterRect.origin.x - 6.0 &&
+                               CGRectGetMaxX(r) <= CGRectGetMaxX(platterRect) + 6.0);
+        BOOL insidePlatterY = (CGRectGetMidY(r) >= platterRect.origin.y - 4.0 &&
+                               CGRectGetMidY(r) <= CGRectGetMaxY(platterRect) + 4.0);
+        BOOL slotSized = (insidePlatterX && insidePlatterY &&
+                          r.size.width >= approxSlotW * 0.52 &&
+                          r.size.width <= approxSlotW * 1.45 &&
+                          r.size.height >= 36.0 &&
+                          r.size.height <= platterRect.size.height + 6.0);
+
+        if (slotSized) {
+            BOOL isSelectionPill = (([clsName containsString:@"Select"] ||
+                                     [clsName containsString:@"Highlight"] ||
+                                     [clsName containsString:@"Indicator"] ||
+                                     [clsName containsString:@"Platter"] ||
+                                     [sub isKindOfClass:[UIVisualEffectView class]] ||
+                                     sub.layer.cornerRadius >= 14.0 ||
+                                     LGT_IsNonClearColor(sub.backgroundColor)) &&
+                                    ![clsName containsString:@"Button"] &&
+                                    ![sub isKindOfClass:[UIControl class]] &&
+                                    !LGT_ViewHasDescendantImageAndLabel(sub));
+            if (isSelectionPill) {
+                if (!hasSelRect) {
+                    selRect = r;
+                    hasSelRect = YES;
+                }
+                continue;
+            }
+
+            BOOL isTabButton = ([clsName containsString:@"Button"] ||
+                                [clsName containsString:@"ItemView"] ||
+                                [sub isKindOfClass:[UIControl class]] ||
+                                LGT_ViewHasDescendantImageAndLabel(sub));
+            if (isTabButton) {
+                [buttonViews addObject:sub];
+                [buttonRects addObject:[NSValue valueWithCGRect:r]];
+                continue;
+            }
+        }
+
+        [q addObjectsFromArray:sub.subviews];
+    }
+
+    if (buttonViews.count != itemCount) {
+        return;
+    }
+
+    NSMutableArray<NSNumber *> *order = [NSMutableArray arrayWithCapacity:itemCount];
+    for (NSUInteger i = 0; i < itemCount; i++) {
+        [order addObject:@(i)];
+    }
+    [order sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        CGRect ra = [buttonRects[a.unsignedIntegerValue] CGRectValue];
+        CGRect rb = [buttonRects[b.unsignedIntegerValue] CGRectValue];
+        CGFloat xa = CGRectGetMidX(ra);
+        CGFloat xb = CGRectGetMidX(rb);
+        if (xa < xb) return NSOrderedAscending;
+        if (xa > xb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+
+    NSMutableArray<LGTTabSlotMetric *> *slots = [NSMutableArray arrayWithCapacity:itemCount];
+    for (NSNumber *idxNum in order) {
+        NSUInteger idx = idxNum.unsignedIntegerValue;
+        UIView *btn = buttonViews[idx];
+        CGRect br = [buttonRects[idx] CGRectValue];
+
+        LGTTabSlotMetric *slot = [[LGTTabSlotMetric alloc] init];
+        slot.slotCenterX = CGRectGetMidX(br) - platterRect.origin.x;
+        slot.slotWidth = br.size.width;
+
+        NSMutableArray<UIView *> *bq = [NSMutableArray arrayWithArray:btn.subviews];
+        NSUInteger bChecked = 0;
+        while (bq.count > 0 && bChecked < 24) {
+            UIView *sv = bq.firstObject;
+            [bq removeObjectAtIndex:0];
+            bChecked++;
+            if (sv.hidden || sv.alpha <= 0.05) continue;
+
+            if (!slot.hasIcon && [sv isKindOfClass:[UIImageView class]]) {
+                UIImageView *iv = (UIImageView *)sv;
+                CGRect ir = [iv convertRect:iv.bounds toView:hostBar];
+                if (iv.image != nil && ir.size.width >= 12.0 && ir.size.width <= 36.0 &&
+                    ir.size.height >= 12.0 && ir.size.height <= 36.0) {
+                    slot.iconCenter = CGPointMake(CGRectGetMidX(ir) - platterRect.origin.x,
+                                                  CGRectGetMidY(ir) - platterRect.origin.y);
+                    slot.iconSize = ir.size;
+                    slot.hasIcon = YES;
+                }
+            } else if (!slot.hasLabel && [sv isKindOfClass:[UILabel class]]) {
+                UILabel *lbl = (UILabel *)sv;
+                CGRect lr = [lbl convertRect:lbl.bounds toView:hostBar];
+                if (lbl.text.length > 0 && lr.size.width >= 10.0 && lr.size.height >= 8.0) {
+                    slot.labelCenter = CGPointMake(CGRectGetMidX(lr) - platterRect.origin.x,
+                                                   CGRectGetMidY(lr) - platterRect.origin.y);
+                    slot.labelSize = lr.size;
+                    slot.hasLabel = YES;
+                }
+            }
+
+            if (slot.hasIcon && slot.hasLabel) break;
+            [bq addObjectsFromArray:sv.subviews];
+        }
+        [slots addObject:slot];
+    }
+
+    LGTNativeTabBarMetrics *metrics = [[LGTNativeTabBarMetrics alloc] init];
+    metrics.platterSize = platterRect.size;
+    if (hasSelRect) {
+        metrics.selectionSize = selRect.size;
+        metrics.selectionMidY = CGRectGetMidY(selRect) - platterRect.origin.y;
+    } else {
+        CGFloat avgW = platterRect.size.width / (CGFloat)itemCount;
+        metrics.selectionSize = CGSizeMake(MIN(MAX(avgW - 2.0, 66.0), 104.0), MAX(platterRect.size.height - 8.0, 44.0));
+        metrics.selectionMidY = platterRect.size.height * 0.5;
+    }
+    metrics.slots = slots;
+
+    objc_setAssociatedObject(hostBar, kLGTCachedSlotMetricsKey, metrics, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 @interface LGTCollapsedPlusTapHandler : NSObject
@@ -1602,27 +1885,66 @@ static void LGT_EnsureBarSubviewOrder(UIView *bar, UITabBar * _Nullable nativeBa
 static void LGT_LayoutPillSlots(UIView *bar, NSInteger activeIdx, CGSize targetSize, BOOL forCollapsed) {
     NSArray<UIImageView *> *icons = objc_getAssociatedObject(bar, kLGTCollapsedPillIconKey);
     NSArray<UILabel *> *labels = objc_getAssociatedObject(bar, kLGTCollapsedPillTitleKey);
+    UIView *selPill = objc_getAssociatedObject(bar, kLGTCollapsedPillSelViewKey);
     NSUInteger n = icons.count;
     if (n == 0) return;
 
     NSInteger safeActive = (activeIdx >= 0 && activeIdx < (NSInteger)n) ? activeIdx : 0;
 
     if (!forCollapsed) {
-        CGFloat slotW = targetSize.width / (CGFloat)n;
+        LGTNativeTabBarMetrics *metrics = objc_getAssociatedObject(bar, kLGTCachedSlotMetricsKey);
+        BOOL useCaptured = (metrics &&
+                            metrics.slots.count == n &&
+                            fabs(metrics.platterSize.width - targetSize.width) <= 8.0 &&
+                            fabs(metrics.platterSize.height - targetSize.height) <= 8.0);
+
+        CGFloat horizPad = 6.0;
+        CGFloat usableW = MAX(targetSize.width - horizPad * 2.0, 80.0);
+        CGFloat fallbackSlotW = usableW / (CGFloat)n;
         CGFloat midY = targetSize.height * 0.5;
-        CGFloat labelW = MAX(slotW - 8.0, 32.0);
+        CGFloat fallbackLabelW = MAX(fallbackSlotW - 8.0, 32.0);
+
+        if (selPill) {
+            CGSize selSize = useCaptured
+                ? metrics.selectionSize
+                : CGSizeMake(MIN(MAX(fallbackSlotW + 6.0, 66.0), 104.0), MAX(targetSize.height - 8.0, 44.0));
+            CGFloat selCx = useCaptured
+                ? metrics.slots[(NSUInteger)safeActive].slotCenterX
+                : (horizPad + ((CGFloat)safeActive + 0.5) * fallbackSlotW);
+            CGFloat selCy = useCaptured ? metrics.selectionMidY : midY;
+            selPill.bounds = CGRectMake(0.0, 0.0, selSize.width, selSize.height);
+            selPill.center = CGPointMake(selCx, selCy);
+            selPill.layer.cornerRadius = selSize.height * 0.5;
+            selPill.transform = CGAffineTransformIdentity;
+            selPill.alpha = 1.0;
+        }
+
         for (NSUInteger i = 0; i < n; i++) {
-            CGFloat cx = ((CGFloat)i + 0.5) * slotW;
+            LGTTabSlotMetric *slot = useCaptured ? metrics.slots[i] : nil;
+            CGFloat cx = slot ? slot.slotCenterX : (horizPad + ((CGFloat)i + 0.5) * fallbackSlotW);
+
             UIImageView *icon = icons[i];
-            icon.bounds = CGRectMake(0.0, 0.0, 22.0, 22.0);
-            icon.center = CGPointMake(cx, midY - 7.0);
+            CGSize iconSz = (slot && slot.hasIcon)
+                ? CGSizeMake(MIN(MAX(slot.iconSize.width, 18.0), 28.0), MIN(MAX(slot.iconSize.height, 18.0), 28.0))
+                : CGSizeMake(22.0, 22.0);
+            CGPoint iconCenter = (slot && slot.hasIcon)
+                ? slot.iconCenter
+                : CGPointMake(cx, midY - 7.0);
+            icon.bounds = CGRectMake(0.0, 0.0, iconSz.width, iconSz.height);
+            icon.center = iconCenter;
             icon.transform = CGAffineTransformIdentity;
             icon.alpha = 1.0;
 
             if (i < labels.count) {
                 UILabel *label = labels[i];
-                label.bounds = CGRectMake(0.0, 0.0, labelW, 12.0);
-                label.center = CGPointMake(cx, midY + 13.0);
+                CGSize labelSz = (slot && slot.hasLabel)
+                    ? CGSizeMake(MAX(slot.labelSize.width + 6.0, 32.0), MAX(slot.labelSize.height + 2.0, 12.0))
+                    : CGSizeMake(slot ? MAX(slot.slotWidth - 8.0, 32.0) : fallbackLabelW, 12.0);
+                CGPoint labelCenter = (slot && slot.hasLabel)
+                    ? slot.labelCenter
+                    : CGPointMake(cx, midY + 13.0);
+                label.bounds = CGRectMake(0.0, 0.0, labelSz.width, labelSz.height);
+                label.center = labelCenter;
                 label.transform = CGAffineTransformIdentity;
                 label.alpha = 1.0;
             }
@@ -1630,6 +1952,14 @@ static void LGT_LayoutPillSlots(UIView *bar, NSInteger activeIdx, CGSize targetS
     } else {
         CGFloat colMidX = targetSize.width * 0.5;
         CGFloat colMidY = targetSize.height * 0.5;
+        if (selPill) {
+            CGFloat selSide = MAX(MIN(targetSize.width, targetSize.height) - 6.0, 24.0);
+            selPill.bounds = CGRectMake(0.0, 0.0, selSide, selSide);
+            selPill.center = CGPointMake(colMidX, colMidY);
+            selPill.layer.cornerRadius = selSide * 0.5;
+            selPill.transform = CGAffineTransformMakeScale(0.82, 0.82);
+            selPill.alpha = 0.0;
+        }
         for (NSUInteger i = 0; i < n; i++) {
             BOOL isActive = ((NSInteger)i == safeActive);
             UIImageView *icon = icons[i];
@@ -1662,6 +1992,7 @@ static UIVisualEffectView *LGT_EnsureCollapsedPillOnBar(UIView *bar,
     NSString *styleKey = reduce ? @"reduce" : @"glass";
 
     UIVisualEffectView *pill = objc_getAssociatedObject(bar, kLGTCollapsedPillKey);
+    UIView *selPill = objc_getAssociatedObject(bar, kLGTCollapsedPillSelViewKey);
     NSMutableArray<UIImageView *> *icons = objc_getAssociatedObject(bar, kLGTCollapsedPillIconKey);
     NSMutableArray<UILabel *> *labels = objc_getAssociatedObject(bar, kLGTCollapsedPillTitleKey);
     UIColor *accent = [UIColor colorWithRed:13.0/255.0 green:83.0/255.0 blue:1.0 alpha:1.0];
@@ -1699,6 +2030,19 @@ static UIVisualEffectView *LGT_EnsureCollapsedPillOnBar(UIView *bar,
         }
     }
 
+    if (!selPill) {
+        selPill = [[UIView alloc] init];
+        selPill.userInteractionEnabled = NO;
+        selPill.layer.cornerCurve = kCACornerCurveContinuous;
+        selPill.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull tc) {
+            if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
+                return [UIColor colorWithWhite:1.0 alpha:0.14];
+            }
+            return [UIColor colorWithWhite:0.0 alpha:0.065];
+        }];
+        objc_setAssociatedObject(bar, kLGTCollapsedPillSelViewKey, selPill, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
     pill.opaque = NO;
     pill.backgroundColor = nil;
     pill.layer.backgroundColor = NULL;
@@ -1713,6 +2057,7 @@ static UIVisualEffectView *LGT_EnsureCollapsedPillOnBar(UIView *bar,
         [icons removeAllObjects];
         [labels removeAllObjects];
 
+        [pill.contentView addSubview:selPill];
         for (NSUInteger i = 0; i < targetCount; i++) {
             UIImageView *iv = [[UIImageView alloc] init];
             iv.contentMode = UIViewContentModeScaleAspectFit;
@@ -1726,6 +2071,10 @@ static UIVisualEffectView *LGT_EnsureCollapsedPillOnBar(UIView *bar,
             [pill.contentView addSubview:lbl];
             [labels addObject:lbl];
         }
+    } else if (selPill.superview != pill.contentView) {
+        [pill.contentView insertSubview:selPill atIndex:0];
+    } else if (pill.contentView.subviews.firstObject != selPill) {
+        [pill.contentView sendSubviewToBack:selPill];
     }
 
     NSInteger safeActive = (activeIdx >= 0 && activeIdx < (NSInteger)targetCount) ? activeIdx : 0;
@@ -1814,6 +2163,7 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
     objc_setAssociatedObject(bar, kLGTBarCollapsedKey, @(collapsed), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     CGRect platterRect = LGT_PlatterRectInHostBar(nativeBar, bar);
+    LGT_CaptureNativeTabSlotMetrics(nativeBar, bar, platterRect);
     CGRect expPillBounds = CGRectZero;
     CGPoint expPillCenter = CGPointZero;
     CGRect colPillBounds = CGRectZero;
@@ -2034,6 +2384,7 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
                     nb.alpha = 1.0;
                     nb.transform = CGAffineTransformIdentity;
                     nb.userInteractionEnabled = YES;
+                    [nb layoutIfNeeded];
                 }
                 if (pl) {
                     pl.hidden = YES;
@@ -2554,7 +2905,6 @@ static void LGT_ApplyLiquidGlassToQKBottomBarImpl(UIView *bar) {
             }
         } else {
             BOOL iconUpdated = NO;
-            BOOL sizeOrModeChanged = NO;
             for (NSUInteger i = 0; i < arranged.count && i < nativeBar.items.count; i++) {
                 UITabBarItem *item = nativeBar.items[i];
                 UIImage *realNormal = nil;
@@ -2562,18 +2912,10 @@ static void LGT_ApplyLiquidGlassToQKBottomBarImpl(UIView *bar) {
                 LGT_UpdateCachedIconsForTab(bar, arranged[i], i, ((NSInteger)i == activeIdx), &realNormal, &realSelected);
 
                 if (realNormal && item.image != realNormal) {
-                    UIImage *prev = item.image;
-                    if (!prev || !CGSizeEqualToSize(prev.size, realNormal.size) || prev.renderingMode != realNormal.renderingMode) {
-                        sizeOrModeChanged = YES;
-                    }
                     item.image = realNormal;
                     iconUpdated = YES;
                 }
                 if (realSelected && item.selectedImage != realSelected) {
-                    UIImage *prev = item.selectedImage;
-                    if (!prev || !CGSizeEqualToSize(prev.size, realSelected.size) || prev.renderingMode != realSelected.renderingMode) {
-                        sizeOrModeChanged = YES;
-                    }
                     item.selectedImage = realSelected;
                     iconUpdated = YES;
                 }
@@ -2588,19 +2930,19 @@ static void LGT_ApplyLiquidGlassToQKBottomBarImpl(UIView *bar) {
                 }
             }
 
-            if (sizeOrModeChanged) {
+            if (iconUpdated) {
                 UITabBarItem *cur = nativeBar.selectedItem;
                 [nativeBar setItems:[nativeBar.items copy] animated:NO];
                 if (cur) nativeBar.selectedItem = cur;
-            } else if (iconUpdated) {
-                [nativeBar setNeedsLayout];
             }
         }
     }
 
     if (!isCollapsed && !nativeBar.hidden && nativeBar.window &&
         nativeBar.bounds.size.width > 40.0 && nativeBar.items.count > 0 &&
-        (!objc_getAssociatedObject(bar, kLGTCachedPlatterRectKey) || nativeBar.subviews.count == 0)) {
+        (!objc_getAssociatedObject(bar, kLGTCachedPlatterRectKey) ||
+         !objc_getAssociatedObject(bar, kLGTCachedSlotMetricsKey) ||
+         nativeBar.subviews.count == 0)) {
         [nativeBar setNeedsLayout];
         [nativeBar layoutIfNeeded];
     }
