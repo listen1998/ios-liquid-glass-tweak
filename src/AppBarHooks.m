@@ -84,7 +84,8 @@ static void hook_qkBottomBar_didAddSubview(UIView *self, SEL _cmd, UIView *subvi
     }
     if (subview &&
         subview.tag != LGTNativeTabBarTag &&
-        subview.tag != LGTCollapsedPillTag) {
+        subview.tag != LGTCollapsedPillTag &&
+        subview.tag != LGTCollapsedPlusTag) {
         LGT_ApplyLiquidGlassToQKBottomBar(self);
     }
 }
@@ -94,8 +95,15 @@ static UIView *hook_qkBottomBar_hitTest(UIView *self, SEL _cmd, CGPoint point, U
         if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) {
             return nil;
         }
+        UIButton *plusBtn = LGT_CollapsedPlusButtonForQKBottomBar(self);
+        if (plusBtn && !plusBtn.hidden && plusBtn.alpha > 0.05 && plusBtn.userInteractionEnabled &&
+            CGRectContainsPoint(plusBtn.frame, point)) {
+            UIView *hit = [plusBtn hitTest:[self convertPoint:point toView:plusBtn] withEvent:event];
+            return hit ?: plusBtn;
+        }
         UIView *pill = LGT_CollapsedPillViewForQKBottomBar(self);
-        if (pill && !pill.hidden && pill.alpha > 0.05 && CGRectContainsPoint(pill.frame, point)) {
+        if (pill && !pill.hidden && pill.alpha > 0.05 && pill.userInteractionEnabled &&
+            CGRectContainsPoint(pill.frame, point)) {
             return pill;
         }
         return nil;

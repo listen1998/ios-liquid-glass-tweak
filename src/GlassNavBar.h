@@ -7,6 +7,7 @@ static const NSInteger LGTGlassViewTag = 2026026;
 static const NSInteger LGTNativeTabBarTag = 2026027;
 static const NSInteger LGTCollapsedPillTag = 2026028;
 static const NSInteger LGTPlusGlassViewTag = 2026029;
+static const NSInteger LGTCollapsedPlusTag = 2026030;
 
 /// 当前运行时是否具备 iOS 26+ 原生 UIGlassEffect 能力。
 BOOL LGT_IsNativeLiquidGlassAvailable(void);
@@ -31,6 +32,9 @@ BOOL LGT_IsQKBottomBarCollapsed(UIView *bar);
 
 /// 返回收起态左侧「首页」液态玻璃胶囊视图（用于 hitTest 透传右侧点击）。
 UIView * _Nullable LGT_CollapsedPillViewForQKBottomBar(UIView *bar);
+
+/// 返回收起态右侧同步下滑的液态玻璃「+」号按钮（位于底栏内部，避免跨视图移动原生悬浮球）。
+UIButton * _Nullable LGT_CollapsedPlusButtonForQKBottomBar(UIView *bar);
 
 /// 根据首页主滚动视图滑动方向与偏移量，联动收起/展开液态玻璃底栏与「+」号按钮。
 void LGT_HandleHomeScrollViewDidScroll(UIView *bar, UIScrollView *scrollView);
