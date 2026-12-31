@@ -4,14 +4,26 @@
 #import <objc/runtime.h>
 
 static Class gQKBottomBarClass = Nil;
+static Class gHMContainerClass = Nil;
 
 static void (*gOrigQKBottomBarLayout)(UIView *, SEL) = NULL;
 static void (*gOrigQKBottomBarDidAddSubview)(UIView *, SEL, UIView *) = NULL;
+static UIView * (*gOrigQKBottomBarHitTest)(UIView *, SEL, CGPoint, UIEvent *) = NULL;
+
+static void (*gOrigFloatingBallLayout)(UIButton *, SEL) = NULL;
+static void (*gOrigFloatingBallDidMoveToWindow)(UIButton *, SEL) = NULL;
+static void (*gOrigFloatingBallSetImage)(UIButton *, SEL, UIImage *, UIControlState) = NULL;
+static void (*gOrigFloatingBallSetHighlighted)(UIButton *, SEL, BOOL) = NULL;
+
+static void (*gOrigTableViewLayout)(UITableView *, SEL) = NULL;
+
 static void (*gOrigHomeVCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
 static void (*gOrigTabVCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
 static void (*gOrigTabVCViewDidAppear)(UIViewController *, SEL, BOOL) = NULL;
 static void (*gOrigFlutterVCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
 static void (*gOrigFlutterVCViewDidAppear)(UIViewController *, SEL, BOOL) = NULL;
+static void (*gOrigFlutterExVCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
+static void (*gOrigFlutterExVCViewDidAppear)(UIViewController *, SEL, BOOL) = NULL;
 
 static UIView *LGT_FindQKBottomBarShallow(UIView *root, NSUInteger depth) {
     if (!root || !gQKBottomBarClass || depth > 2) return nil;
@@ -28,6 +40,22 @@ static UIView *LGT_FindQKBottomBarShallow(UIView *root, NSUInteger depth) {
     return nil;
 }
 
+static UIView *LGT_FindAncestorQKBottomBar(UIView *view) {
+    if (!view || !gQKBottomBarClass) return nil;
+    UIView *cur = view.superview;
+    NSUInteger hops = 0;
+    while (cur && hops < 6) {
+        for (UIView *sub in cur.subviews) {
+            if ([sub isKindOfClass:gQKBottomBarClass]) {
+                return sub;
+            }
+        }
+        cur = cur.superview;
+        hops++;
+    }
+    return nil;
+}
+
 static void LGT_SyncBottomBarFromVC(UIViewController *vc) {
     if (!vc || !vc.isViewLoaded || !gQKBottomBarClass) return;
 
@@ -37,17 +65,9 @@ static void LGT_SyncBottomBarFromVC(UIViewController *vc) {
         return;
     }
 
-    UIView *cur = vc.view.superview;
-    NSUInteger hops = 0;
-    while (cur && hops < 6) {
-        for (UIView *sub in cur.subviews) {
-            if ([sub isKindOfClass:gQKBottomBarClass]) {
-                LGT_ApplyLiquidGlassToQKBottomBar(sub);
-                return;
-            }
-        }
-        cur = cur.superview;
-        hops++;
+    UIView *bar = LGT_FindAncestorQKBottomBar(vc.view);
+    if (bar) {
+        LGT_ApplyLiquidGlassToQKBottomBar(bar);
     }
 }
 
@@ -62,8 +82,66 @@ static void hook_qkBottomBar_didAddSubview(UIView *self, SEL _cmd, UIView *subvi
     if (gOrigQKBottomBarDidAddSubview) {
         gOrigQKBottomBarDidAddSubview(self, _cmd, subview);
     }
-    if (subview && subview.tag != LGTNativeTabBarTag) {
+    if (subview &&
+        subview.tag != LGTNativeTabBarTag &&
+        subview.tag != LGTCollapsedPillTag) {
         LGT_ApplyLiquidGlassToQKBottomBar(self);
+    }
+}
+
+static UIView *hook_qkBottomBar_hitTest(UIView *self, SEL _cmd, CGPoint point, UIEvent *event) {
+    if (LGT_IsQKBottomBarCollapsed(self)) {
+        if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) {
+            return nil;
+        }
+        UIView *pill = LGT_CollapsedPillViewForQKBottomBar(self);
+        if (pill && !pill.hidden && pill.alpha > 0.05 && CGRectContainsPoint(pill.frame, point)) {
+            return pill;
+        }
+        return nil;
+    }
+    return gOrigQKBottomBarHitTest ? gOrigQKBottomBarHitTest(self, _cmd, point, event) : nil;
+}
+
+static void hook_floatingBall_layoutSubviews(UIButton *self, SEL _cmd) {
+    if (gOrigFloatingBallLayout) {
+        gOrigFloatingBallLayout(self, _cmd);
+    }
+    LGT_ApplyLiquidGlassToFloatingPlusButton(self);
+}
+
+static void hook_floatingBall_didMoveToWindow(UIButton *self, SEL _cmd) {
+    if (gOrigFloatingBallDidMoveToWindow) {
+        gOrigFloatingBallDidMoveToWindow(self, _cmd);
+    }
+    LGT_ApplyLiquidGlassToFloatingPlusButton(self);
+}
+
+static void hook_floatingBall_setImage(UIButton *self, SEL _cmd, UIImage *image, UIControlState state) {
+    if (gOrigFloatingBallSetImage) {
+        gOrigFloatingBallSetImage(self, _cmd, image, state);
+    }
+    LGT_ApplyLiquidGlassToFloatingPlusButton(self);
+}
+
+static void hook_floatingBall_setHighlighted(UIButton *self, SEL _cmd, BOOL highlighted) {
+    if (gOrigFloatingBallSetHighlighted) {
+        gOrigFloatingBallSetHighlighted(self, _cmd, highlighted);
+    }
+    LGT_UpdateFloatingPlusHighlight(self, highlighted);
+}
+
+static void hook_tableView_layoutSubviews(UITableView *self, SEL _cmd) {
+    if (gOrigTableViewLayout) {
+        gOrigTableViewLayout(self, _cmd);
+    }
+    if (!self.window || !gHMContainerClass || !gQKBottomBarClass) return;
+    id del = self.delegate;
+    if (!del || ![del isKindOfClass:gHMContainerClass]) return;
+
+    UIView *bar = LGT_FindAncestorQKBottomBar(self);
+    if (bar) {
+        LGT_HandleHomeScrollViewDidScroll(bar, self);
     }
 }
 
@@ -102,8 +180,24 @@ static void hook_flutterVC_viewDidAppear(UIViewController *self, SEL _cmd, BOOL 
     LGT_SyncBottomBarFromVC(self);
 }
 
+static void hook_flutterExVC_viewDidLayoutSubviews(UIViewController *self, SEL _cmd) {
+    if (gOrigFlutterExVCViewDidLayoutSubviews) {
+        gOrigFlutterExVCViewDidLayoutSubviews(self, _cmd);
+    }
+    LGT_SyncBottomBarFromVC(self);
+}
+
+static void hook_flutterExVC_viewDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
+    if (gOrigFlutterExVCViewDidAppear) {
+        gOrigFlutterExVCViewDidAppear(self, _cmd, animated);
+    }
+    LGT_SyncBottomBarFromVC(self);
+}
+
 void LGT_InstallAppBarHooks(void) {
     gQKBottomBarClass = NSClassFromString(@"QKCloudHomeBottomBar");
+    gHMContainerClass = NSClassFromString(@"QKCloudHMContainerView");
+
     if (gQKBottomBarClass) {
         IMP origLayout = NULL;
         if (LGT_SwizzleInstanceMethod(gQKBottomBarClass,
@@ -119,6 +213,59 @@ void LGT_InstallAppBarHooks(void) {
                                       (IMP)hook_qkBottomBar_didAddSubview,
                                       &origAdd)) {
             gOrigQKBottomBarDidAddSubview = (void (*)(UIView *, SEL, UIView *))origAdd;
+        }
+
+        IMP origHit = NULL;
+        if (LGT_SwizzleInstanceMethod(gQKBottomBarClass,
+                                      @selector(hitTest:withEvent:),
+                                      (IMP)hook_qkBottomBar_hitTest,
+                                      &origHit)) {
+            gOrigQKBottomBarHitTest = (UIView * (*)(UIView *, SEL, CGPoint, UIEvent *))origHit;
+        }
+    }
+
+    Class plusBtnCls = NSClassFromString(@"QKFloatingBallButton");
+    if (plusBtnCls) {
+        IMP origLayout = NULL;
+        if (LGT_SwizzleInstanceMethod(plusBtnCls,
+                                      @selector(layoutSubviews),
+                                      (IMP)hook_floatingBall_layoutSubviews,
+                                      &origLayout)) {
+            gOrigFloatingBallLayout = (void (*)(UIButton *, SEL))origLayout;
+        }
+
+        IMP origMove = NULL;
+        if (LGT_SwizzleInstanceMethod(plusBtnCls,
+                                      @selector(didMoveToWindow),
+                                      (IMP)hook_floatingBall_didMoveToWindow,
+                                      &origMove)) {
+            gOrigFloatingBallDidMoveToWindow = (void (*)(UIButton *, SEL))origMove;
+        }
+
+        IMP origImg = NULL;
+        if (LGT_SwizzleInstanceMethod(plusBtnCls,
+                                      @selector(setImage:forState:),
+                                      (IMP)hook_floatingBall_setImage,
+                                      &origImg)) {
+            gOrigFloatingBallSetImage = (void (*)(UIButton *, SEL, UIImage *, UIControlState))origImg;
+        }
+
+        IMP origHi = NULL;
+        if (LGT_SwizzleInstanceMethod(plusBtnCls,
+                                      @selector(setHighlighted:),
+                                      (IMP)hook_floatingBall_setHighlighted,
+                                      &origHi)) {
+            gOrigFloatingBallSetHighlighted = (void (*)(UIButton *, SEL, BOOL))origHi;
+        }
+    }
+
+    if (gHMContainerClass) {
+        IMP origTbl = NULL;
+        if (LGT_SwizzleInstanceMethod([UITableView class],
+                                      @selector(layoutSubviews),
+                                      (IMP)hook_tableView_layoutSubviews,
+                                      &origTbl)) {
+            gOrigTableViewLayout = (void (*)(UITableView *, SEL))origTbl;
         }
     }
 
@@ -169,6 +316,25 @@ void LGT_InstallAppBarHooks(void) {
                                       (IMP)hook_flutterVC_viewDidAppear,
                                       &origAppear)) {
             gOrigFlutterVCViewDidAppear = (void (*)(UIViewController *, SEL, BOOL))origAppear;
+        }
+    }
+
+    Class flutterExVCCls = NSClassFromString(@"FlutterViewControllerEx");
+    if (flutterExVCCls && flutterExVCCls != flutterVCCls) {
+        IMP origLayout = NULL;
+        if (LGT_SwizzleInstanceMethod(flutterExVCCls,
+                                      @selector(viewDidLayoutSubviews),
+                                      (IMP)hook_flutterExVC_viewDidLayoutSubviews,
+                                      &origLayout)) {
+            gOrigFlutterExVCViewDidLayoutSubviews = (void (*)(UIViewController *, SEL))origLayout;
+        }
+
+        IMP origAppear = NULL;
+        if (LGT_SwizzleInstanceMethod(flutterExVCCls,
+                                      @selector(viewDidAppear:),
+                                      (IMP)hook_flutterExVC_viewDidAppear,
+                                      &origAppear)) {
+            gOrigFlutterExVCViewDidAppear = (void (*)(UIViewController *, SEL, BOOL))origAppear;
         }
     }
 }
