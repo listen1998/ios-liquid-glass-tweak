@@ -2,6 +2,7 @@
 #import "SwizzleHelper.h"
 #import "GlassNavBar.h"
 #import "AppBarHooks.h"
+#import "PageScanner.h"
 
 static void (*orig_tabBar_layoutSubviews)(UITabBar *, SEL) = NULL;
 static void (*orig_navBar_layoutSubviews)(UINavigationBar *, SEL) = NULL;
@@ -41,5 +42,6 @@ static void LiquidGlassTweakInit(void) {
         }
 
         LGT_InstallAppBarHooks();
+        LGT_InstallPageScanner();
     }
 }
