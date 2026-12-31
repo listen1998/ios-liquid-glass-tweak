@@ -1,5 +1,6 @@
 #import "PageScanner.h"
 #import "GlassNavBar.h"
+#import "SwizzleHelper.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -13,6 +14,7 @@ typedef NS_ENUM(NSInteger, LGTScanMode) {
     LGTScanModeHomePlusAndScroll,
     LGTScanModeBottomFooterAndFlutter,
     LGTScanModeIOS26GlassAPIs,
+    LGTScanModeFlutterProbe,
 };
 
 #pragma mark - 基础辅助
@@ -702,7 +704,509 @@ static void LGT_AppendIOS26APISection(NSMutableArray<NSString *> *lines) {
     LGT_AppendObjCClassSummary(NSClassFromString(@"UITabBarController"), @"minimiz,collapse,bottom,accessory,sidebar,tab,glass,mode", lines);
 }
 
+#pragma mark - Flutter 通道与容器运行时探测
+
+typedef void (^LGTFlutterResultBlock)(id _Nullable result);
+typedef void (^LGTFlutterMethodHandlerBlock)(id call, LGTFlutterResultBlock result);
+typedef void (^LGTFlutterBasicHandlerBlock)(id _Nullable message, LGTFlutterResultBlock reply);
+
+static void (*gOrigMCInvoke)(id, SEL, NSString *, id _Nullable) = NULL;
+static void (*gOrigMCInvokeResult)(id, SEL, NSString *, id _Nullable, LGTFlutterResultBlock _Nullable) = NULL;
+static void (*gOrigMCSetHandler)(id, SEL, LGTFlutterMethodHandlerBlock _Nullable) = NULL;
+
+static void (*gOrigBCSend)(id, SEL, id _Nullable) = NULL;
+static void (*gOrigBCSendReply)(id, SEL, id _Nullable, LGTFlutterResultBlock _Nullable) = NULL;
+static void (*gOrigBCSetHandler)(id, SEL, LGTFlutterBasicHandlerBlock _Nullable) = NULL;
+
+static double (*gOrigHomeVCBottomBarHeight)(id, SEL) = NULL;
+static void (*gOrigHomeVCSetFlutterParams)(id, SEL, id _Nullable) = NULL;
+static void (*gOrigHomeVCNotifySwitchObj)(id, SEL, id _Nullable) = NULL;
+static void (*gOrigHomeVCNotifySwitchInt)(id, SEL, long long) = NULL;
+
+static __thread int tLGTMCInvokeDepth = 0;
+static __thread int tLGTBCSendDepth = 0;
+
+static NSMutableArray<NSString *> *LGT_FlutterProbeLogs(void) {
+    static NSMutableArray<NSString *> *buf = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        buf = [NSMutableArray array];
+    });
+    return buf;
+}
+
+static NSMutableSet<NSString *> *LGT_SeenFlutterChannels(void) {
+    static NSMutableSet<NSString *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSMutableSet set];
+    });
+    return set;
+}
+
+static void LGT_AppendFlutterProbeLog(NSString *line) {
+    if (line.length == 0) return;
+    NSMutableArray<NSString *> *buf = LGT_FlutterProbeLogs();
+    @synchronized (buf) {
+        [buf addObject:line];
+        while (buf.count > 120) {
+            [buf removeObjectAtIndex:0];
+        }
+    }
+}
+
+static void LGT_RecordSeenChannel(NSString * _Nullable name) {
+    if (name.length == 0) return;
+    NSMutableSet<NSString *> *set = LGT_SeenFlutterChannels();
+    @synchronized (set) {
+        if (set.count < 100) {
+            [set addObject:name];
+        }
+    }
+}
+
+static void LGT_ClearFlutterProbeLogs(void) {
+    NSMutableArray<NSString *> *buf = LGT_FlutterProbeLogs();
+    @synchronized (buf) {
+        [buf removeAllObjects];
+    }
+}
+
+static id _Nullable LGT_SafeObjGetter(id obj, NSString *selName) {
+    if (!obj || selName.length == 0) return nil;
+    SEL sel = NSSelectorFromString(selName);
+    if (![obj respondsToSelector:sel]) return nil;
+    Method m = class_getInstanceMethod([obj class], sel);
+    if (!m || method_getNumberOfArguments(m) != 2) return nil;
+    char *rt = method_copyReturnType(m);
+    BOOL isObj = (rt && rt[0] == '@');
+    if (rt) free(rt);
+    if (!isObj) return nil;
+    @try {
+        return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+    } @catch (NSException * __unused ex) {
+        return nil;
+    }
+}
+
+static NSString *LGT_ChannelNameOf(id channel) {
+    id name = LGT_SafeObjGetter(channel, @"name");
+    if ([name isKindOfClass:[NSString class]] && ((NSString *)name).length > 0) {
+        return (NSString *)name;
+    }
+    @try {
+        Ivar iv = class_getInstanceVariable([channel class], "_name");
+        if (iv) {
+            id ivVal = object_getIvar(channel, iv);
+            if ([ivVal isKindOfClass:[NSString class]] && ((NSString *)ivVal).length > 0) {
+                return (NSString *)ivVal;
+            }
+        }
+    } @catch (NSException * __unused ex) {
+    }
+    return NSStringFromClass([channel class]);
+}
+
+static BOOL LGT_ShouldLogChannelTraffic(NSString * _Nullable name) {
+    if (name.length == 0) return YES;
+    static NSArray<NSString *> *noisy = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        noisy = @[
+            @"flutter/keyevent",
+            @"flutter/mousecursor",
+            @"flutter/accessibility",
+            @"flutter/textinput",
+            @"flutter/skia",
+            @"flutter/deferredcomponent",
+            @"flutter/spellcheck",
+            @"flutter/scribe"
+        ];
+    });
+    for (NSString *n in noisy) {
+        if ([name isEqualToString:n]) return NO;
+    }
+    return YES;
+}
+
+static NSString *LGT_FormatProbeValue(id _Nullable val) {
+    if (!val || val == [NSNull null]) return @"nil";
+    if ([val isKindOfClass:[NSData class]]) {
+        NSData *d = (NSData *)val;
+        const uint8_t *bytes = (const uint8_t *)d.bytes;
+        NSUInteger n = MIN(d.length, (NSUInteger)16);
+        NSMutableString *hex = [NSMutableString stringWithCapacity:n * 2];
+        for (NSUInteger i = 0; i < n; i++) {
+            [hex appendFormat:@"%02X", bytes[i]];
+        }
+        return [NSString stringWithFormat:@"<NSData len=%lu hex=%@%s>",
+                (unsigned long)d.length, hex, d.length > 16 ? "..." : ""];
+    }
+    return LGT_TruncateSingleLine([val description], 260);
+}
+
+static void hook_mc_invokeMethod(id self, SEL _cmd, NSString *method, id _Nullable arguments) {
+    NSString *ch = LGT_ChannelNameOf(self);
+    LGT_RecordSeenChannel([NSString stringWithFormat:@"MC:%@", ch]);
+    BOOL shouldLog = (tLGTMCInvokeDepth == 0 && LGT_ShouldLogChannelTraffic(ch));
+    if (shouldLog) {
+        LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[MC N->D] %@ :: %@(%@)",
+                                   ch, method ?: @"?", LGT_FormatProbeValue(arguments)]);
+    }
+    tLGTMCInvokeDepth++;
+    @try {
+        if (gOrigMCInvoke) {
+            gOrigMCInvoke(self, _cmd, method, arguments);
+        }
+    } @finally {
+        tLGTMCInvokeDepth--;
+    }
+}
+
+static void hook_mc_invokeMethodResult(id self,
+                                       SEL _cmd,
+                                       NSString *method,
+                                       id _Nullable arguments,
+                                       LGTFlutterResultBlock _Nullable callback) {
+    NSString *ch = LGT_ChannelNameOf(self);
+    LGT_RecordSeenChannel([NSString stringWithFormat:@"MC:%@", ch]);
+    BOOL shouldLog = (tLGTMCInvokeDepth == 0 && LGT_ShouldLogChannelTraffic(ch));
+    if (shouldLog) {
+        LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[MC N->D] %@ :: %@(%@)",
+                                   ch, method ?: @"?", LGT_FormatProbeValue(arguments)]);
+    }
+
+    LGTFlutterResultBlock origCb = [callback copy];
+    LGTFlutterResultBlock forwardCb = origCb;
+    if (shouldLog && origCb) {
+        NSString *chCopy = [ch copy];
+        NSString *mCopy = [method copy];
+        forwardCb = ^(id _Nullable res) {
+            LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[MC D=>N] %@ :: %@ -> %@",
+                                       chCopy, mCopy ?: @"?", LGT_FormatProbeValue(res)]);
+            origCb(res);
+        };
+    }
+
+    tLGTMCInvokeDepth++;
+    @try {
+        if (gOrigMCInvokeResult) {
+            gOrigMCInvokeResult(self, _cmd, method, arguments, forwardCb);
+        }
+    } @finally {
+        tLGTMCInvokeDepth--;
+    }
+}
+
+static void hook_mc_setMethodCallHandler(id self, SEL _cmd, LGTFlutterMethodHandlerBlock _Nullable handler) {
+    NSString *ch = LGT_ChannelNameOf(self);
+    LGT_RecordSeenChannel([NSString stringWithFormat:@"MC:%@ (handler=%d)", ch, handler ? 1 : 0]);
+    if (!handler) {
+        if (gOrigMCSetHandler) gOrigMCSetHandler(self, _cmd, nil);
+        return;
+    }
+
+    LGTFlutterMethodHandlerBlock origHandler = [handler copy];
+    NSString *chCopy = [ch copy];
+    LGTFlutterMethodHandlerBlock wrapped = ^(id call, LGTFlutterResultBlock result) {
+        id mNameObj = LGT_SafeObjGetter(call, @"method");
+        NSString *mName = [mNameObj isKindOfClass:[NSString class]] ? (NSString *)mNameObj : @"?";
+        id args = LGT_SafeObjGetter(call, @"arguments");
+        BOOL logThis = LGT_ShouldLogChannelTraffic(chCopy);
+        if (logThis) {
+            LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[MC D->N] %@ :: %@(%@)",
+                                       chCopy, mName, LGT_FormatProbeValue(args)]);
+        }
+
+        LGTFlutterResultBlock origRes = [result copy];
+        LGTFlutterResultBlock wrappedRes = origRes;
+        if (logThis && origRes) {
+            wrappedRes = ^(id _Nullable res) {
+                LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[MC N=>D] %@ :: %@ => %@",
+                                           chCopy, mName, LGT_FormatProbeValue(res)]);
+                origRes(res);
+            };
+        }
+        origHandler(call, wrappedRes);
+    };
+
+    if (gOrigMCSetHandler) {
+        gOrigMCSetHandler(self, _cmd, wrapped);
+    }
+}
+
+static void hook_bc_sendMessage(id self, SEL _cmd, id _Nullable message) {
+    NSString *ch = LGT_ChannelNameOf(self);
+    LGT_RecordSeenChannel([NSString stringWithFormat:@"BC:%@", ch]);
+    BOOL shouldLog = (tLGTBCSendDepth == 0 && LGT_ShouldLogChannelTraffic(ch));
+    if (shouldLog) {
+        LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[BC N->D] %@ :: %@",
+                                   ch, LGT_FormatProbeValue(message)]);
+    }
+    tLGTBCSendDepth++;
+    @try {
+        if (gOrigBCSend) {
+            gOrigBCSend(self, _cmd, message);
+        }
+    } @finally {
+        tLGTBCSendDepth--;
+    }
+}
+
+static void hook_bc_sendMessageReply(id self,
+                                     SEL _cmd,
+                                     id _Nullable message,
+                                     LGTFlutterResultBlock _Nullable callback) {
+    NSString *ch = LGT_ChannelNameOf(self);
+    LGT_RecordSeenChannel([NSString stringWithFormat:@"BC:%@", ch]);
+    BOOL shouldLog = (tLGTBCSendDepth == 0 && LGT_ShouldLogChannelTraffic(ch));
+    if (shouldLog) {
+        LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[BC N->D] %@ :: %@",
+                                   ch, LGT_FormatProbeValue(message)]);
+    }
+    LGTFlutterResultBlock origCb = [callback copy];
+    LGTFlutterResultBlock forwardCb = origCb;
+    if (shouldLog && origCb) {
+        NSString *chCopy = [ch copy];
+        forwardCb = ^(id _Nullable reply) {
+            LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[BC D=>N] %@ -> %@",
+                                       chCopy, LGT_FormatProbeValue(reply)]);
+            origCb(reply);
+        };
+    }
+    tLGTBCSendDepth++;
+    @try {
+        if (gOrigBCSendReply) {
+            gOrigBCSendReply(self, _cmd, message, forwardCb);
+        }
+    } @finally {
+        tLGTBCSendDepth--;
+    }
+}
+
+static void hook_bc_setMessageHandler(id self, SEL _cmd, LGTFlutterBasicHandlerBlock _Nullable handler) {
+    NSString *ch = LGT_ChannelNameOf(self);
+    LGT_RecordSeenChannel([NSString stringWithFormat:@"BC:%@ (handler=%d)", ch, handler ? 1 : 0]);
+    if (!handler) {
+        if (gOrigBCSetHandler) gOrigBCSetHandler(self, _cmd, nil);
+        return;
+    }
+
+    LGTFlutterBasicHandlerBlock origHandler = [handler copy];
+    NSString *chCopy = [ch copy];
+    LGTFlutterBasicHandlerBlock wrapped = ^(id _Nullable message, LGTFlutterResultBlock reply) {
+        BOOL logThis = LGT_ShouldLogChannelTraffic(chCopy);
+        if (logThis) {
+            LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[BC D->N] %@ :: %@",
+                                       chCopy, LGT_FormatProbeValue(message)]);
+        }
+        LGTFlutterResultBlock origReply = [reply copy];
+        LGTFlutterResultBlock wrappedReply = origReply;
+        if (logThis && origReply) {
+            wrappedReply = ^(id _Nullable r) {
+                LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[BC N=>D] %@ => %@",
+                                           chCopy, LGT_FormatProbeValue(r)]);
+                origReply(r);
+            };
+        }
+        origHandler(message, wrappedReply);
+    };
+
+    if (gOrigBCSetHandler) {
+        gOrigBCSetHandler(self, _cmd, wrapped);
+    }
+}
+
+static double hook_homeVC_bottomBarHeight(id self, SEL _cmd) {
+    double orig = gOrigHomeVCBottomBarHeight ? gOrigHomeVCBottomBarHeight(self, _cmd) : 0.0;
+    LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[HomeVC] bottomBarHeight -> %.2f", orig]);
+    return orig;
+}
+
+static void hook_homeVC_setFlutterParams(id self, SEL _cmd, id _Nullable params) {
+    LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[HomeVC] setFlutterPageParams: %@",
+                               LGT_FormatProbeValue(params)]);
+    if (gOrigHomeVCSetFlutterParams) {
+        gOrigHomeVCSetFlutterParams(self, _cmd, params);
+    }
+}
+
+static void hook_homeVC_notifySwitchObj(id self, SEL _cmd, id _Nullable arg) {
+    LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[HomeVC] notifyFlutterPageSwitch: %@",
+                               LGT_FormatProbeValue(arg)]);
+    if (gOrigHomeVCNotifySwitchObj) {
+        gOrigHomeVCNotifySwitchObj(self, _cmd, arg);
+    }
+}
+
+static void hook_homeVC_notifySwitchInt(id self, SEL _cmd, long long arg) {
+    LGT_AppendFlutterProbeLog([NSString stringWithFormat:@"[HomeVC] notifyFlutterPageSwitch: %lld", arg]);
+    if (gOrigHomeVCNotifySwitchInt) {
+        gOrigHomeVCNotifySwitchInt(self, _cmd, arg);
+    }
+}
+
+static BOOL LGT_CheckMethodArgCountAndChar(Class cls, SEL sel, unsigned int expectedArgs, int argIndex, const char *allowedChars) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != expectedArgs) return NO;
+    char *t = (argIndex < 0) ? method_copyReturnType(m) : method_copyArgumentType(m, (unsigned int)argIndex);
+    BOOL ok = (t != NULL && strchr(allowedChars, t[0]) != NULL);
+    if (t) free(t);
+    return ok;
+}
+
+static void LGT_InstallFlutterProbeHooksIfAvailable(void) {
+    static BOOL sMCHooked = NO;
+    static BOOL sBCHooked = NO;
+    static BOOL sHomeVCHooked = NO;
+
+    if (!sMCHooked) {
+        Class mcCls = NSClassFromString(@"FlutterMethodChannel");
+        if (mcCls) {
+            sMCHooked = YES;
+            if (LGT_CheckMethodArgCountAndChar(mcCls, @selector(invokeMethod:arguments:), 4, 2, "@")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(mcCls, @selector(invokeMethod:arguments:), (IMP)hook_mc_invokeMethod, &orig)) {
+                    gOrigMCInvoke = (void (*)(id, SEL, NSString *, id))orig;
+                }
+            }
+            if (LGT_CheckMethodArgCountAndChar(mcCls, @selector(invokeMethod:arguments:result:), 5, 4, "@")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(mcCls, @selector(invokeMethod:arguments:result:), (IMP)hook_mc_invokeMethodResult, &orig)) {
+                    gOrigMCInvokeResult = (void (*)(id, SEL, NSString *, id, LGTFlutterResultBlock))orig;
+                }
+            }
+            if (LGT_CheckMethodArgCountAndChar(mcCls, @selector(setMethodCallHandler:), 3, 2, "@")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(mcCls, @selector(setMethodCallHandler:), (IMP)hook_mc_setMethodCallHandler, &orig)) {
+                    gOrigMCSetHandler = (void (*)(id, SEL, LGTFlutterMethodHandlerBlock))orig;
+                }
+            }
+        }
+    }
+
+    if (!sBCHooked) {
+        Class bcCls = NSClassFromString(@"FlutterBasicMessageChannel");
+        if (bcCls) {
+            sBCHooked = YES;
+            if (LGT_CheckMethodArgCountAndChar(bcCls, @selector(sendMessage:), 3, 2, "@")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(bcCls, @selector(sendMessage:), (IMP)hook_bc_sendMessage, &orig)) {
+                    gOrigBCSend = (void (*)(id, SEL, id))orig;
+                }
+            }
+            if (LGT_CheckMethodArgCountAndChar(bcCls, @selector(sendMessage:reply:), 4, 3, "@")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(bcCls, @selector(sendMessage:reply:), (IMP)hook_bc_sendMessageReply, &orig)) {
+                    gOrigBCSendReply = (void (*)(id, SEL, id, LGTFlutterResultBlock))orig;
+                }
+            }
+            if (LGT_CheckMethodArgCountAndChar(bcCls, @selector(setMessageHandler:), 3, 2, "@")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(bcCls, @selector(setMessageHandler:), (IMP)hook_bc_setMessageHandler, &orig)) {
+                    gOrigBCSetHandler = (void (*)(id, SEL, LGTFlutterBasicHandlerBlock))orig;
+                }
+            }
+        }
+    }
+
+    if (!sHomeVCHooked) {
+        Class homeVCCls = NSClassFromString(@"QKCloudHomePageViewController");
+        if (homeVCCls) {
+            sHomeVCHooked = YES;
+            SEL bhSel = NSSelectorFromString(@"bottomBarHeight");
+            if (LGT_CheckMethodArgCountAndChar(homeVCCls, bhSel, 2, -1, "d")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(homeVCCls, bhSel, (IMP)hook_homeVC_bottomBarHeight, &orig)) {
+                    gOrigHomeVCBottomBarHeight = (double (*)(id, SEL))orig;
+                }
+            }
+            SEL spSel = NSSelectorFromString(@"setFlutterPageParams:");
+            if (LGT_CheckMethodArgCountAndChar(homeVCCls, spSel, 3, 2, "@")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(homeVCCls, spSel, (IMP)hook_homeVC_setFlutterParams, &orig)) {
+                    gOrigHomeVCSetFlutterParams = (void (*)(id, SEL, id))orig;
+                }
+            }
+            SEL nsSel = NSSelectorFromString(@"notifyFlutterPageSwitch:");
+            if (LGT_CheckMethodArgCountAndChar(homeVCCls, nsSel, 3, 2, "@")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(homeVCCls, nsSel, (IMP)hook_homeVC_notifySwitchObj, &orig)) {
+                    gOrigHomeVCNotifySwitchObj = (void (*)(id, SEL, id))orig;
+                }
+            } else if (LGT_CheckMethodArgCountAndChar(homeVCCls, nsSel, 3, 2, "qilQILBc")) {
+                IMP orig = NULL;
+                if (LGT_SwizzleInstanceMethod(homeVCCls, nsSel, (IMP)hook_homeVC_notifySwitchInt, &orig)) {
+                    gOrigHomeVCNotifySwitchInt = (void (*)(id, SEL, long long))orig;
+                }
+            }
+        }
+    }
+}
+
+static void LGT_AppendFlutterProbeSection(UIWindow *window, NSMutableArray<NSString *> *lines) {
+    [lines addObject:@""];
+    [lines addObject:@"=== 7. Flutter 类结构、悬浮球管理器与通道日志 ==="];
+    [lines addObject:[NSString stringWithFormat:@"ChannelClasses: FlutterMethodChannel=%d FlutterBasicMessageChannel=%d",
+                      NSClassFromString(@"FlutterMethodChannel") != nil ? 1 : 0,
+                      NSClassFromString(@"FlutterBasicMessageChannel") != nil ? 1 : 0]];
+
+    LGT_AppendObjCClassSummary(NSClassFromString(@"QKCloudFloatingBallManager"), nil, lines);
+    LGT_AppendObjCClassSummary(NSClassFromString(@"QKCloudFlutterTabViewController"), nil, lines);
+    LGT_AppendObjCClassSummary(NSClassFromString(@"QKFlutterViewController"), nil, lines);
+    LGT_AppendObjCClassSummary(NSClassFromString(@"FlutterViewControllerEx"), nil, lines);
+    LGT_AppendObjCClassSummary(NSClassFromString(@"FlutterViewController"),
+                               @"channel,messenger,engine,plugin,view,safe,bottom,bar,inset,metric,viewport,semantic",
+                               lines);
+    LGT_AppendObjCClassSummary(NSClassFromString(@"FlutterEngine"),
+                               @"channel,messenger,plugin,navigation,isolate,binary,run,entry,view",
+                               lines);
+
+    Class fvCls = NSClassFromString(@"FlutterView");
+    UIView *fv = fvCls ? LGT_FindFirstViewByClass(window, fvCls) : nil;
+    if (fv) {
+        NSArray *a11yEls = fv.accessibilityElements;
+        [lines addObject:[NSString stringWithFormat:@"FlutterView runtime: subviews=%lu layers=%lu a11yCount=%lu",
+                          (unsigned long)fv.subviews.count,
+                          (unsigned long)fv.layer.sublayers.count,
+                          (unsigned long)a11yEls.count]];
+        NSUInteger lIdx = 0;
+        for (CALayer *layer in fv.layer.sublayers) {
+            if (lIdx >= 10) break;
+            [lines addObject:[NSString stringWithFormat:@"  fv.layer[%lu]: %@ frame=%@ hid=%d op=%.2f",
+                              (unsigned long)lIdx, NSStringFromClass([layer class]),
+                              NSStringFromCGRect(layer.frame), layer.hidden ? 1 : 0, layer.opacity]];
+            lIdx++;
+        }
+    }
+
+    NSMutableSet<NSString *> *seen = LGT_SeenFlutterChannels();
+    NSArray<NSString *> *sortedSeen = nil;
+    @synchronized (seen) {
+        sortedSeen = [seen.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    }
+    [lines addObject:[NSString stringWithFormat:@"-- 已观测到的 Flutter 通道 (%lu) --", (unsigned long)sortedSeen.count]];
+    for (NSString *ch in sortedSeen) {
+        [lines addObject:[NSString stringWithFormat:@"  ch: %@", ch]];
+    }
+
+    NSMutableArray<NSString *> *buf = LGT_FlutterProbeLogs();
+    NSArray<NSString *> *snap = nil;
+    @synchronized (buf) {
+        snap = [buf copy];
+    }
+    [lines addObject:[NSString stringWithFormat:@"-- 通道与参数调用流水 (%lu) --", (unsigned long)snap.count]];
+    if (snap.count == 0) {
+        [lines addObject:@"  (暂无记录，请先在首页/文件/传输间切换一次或滑动列表后再扫描)"];
+    } else {
+        for (NSString *entry in snap) {
+            [lines addObject:[NSString stringWithFormat:@"  %@", entry]];
+        }
+    }
+}
+
 static NSString *LGT_BuildScanReportWithMode(UIWindow * _Nullable window, LGTScanMode mode) {
+    LGT_InstallFlutterProbeHooksIfAvailable();
     UIWindow *targetWin = window ?: LGT_ActiveKeyWindow();
     if (!targetWin) return @"未找到活跃 UIWindow";
 
@@ -718,8 +1222,9 @@ static NSString *LGT_BuildScanReportWithMode(UIWindow * _Nullable window, LGTSca
     if (mode == LGTScanModeFull || mode == LGTScanModeHomePlusAndScroll || mode == LGTScanModeBottomFooterAndFlutter) {
         LGT_AppendHomeContainerAndBottomZone(targetWin, lines);
     }
-    if (mode == LGTScanModeFull || mode == LGTScanModeBottomFooterAndFlutter) {
+    if (mode == LGTScanModeFull || mode == LGTScanModeBottomFooterAndFlutter || mode == LGTScanModeFlutterProbe) {
         LGT_AppendFlutterAndParamsSection(targetWin, interestingClasses, lines);
+        LGT_AppendFlutterProbeSection(targetWin, lines);
     }
     if (mode == LGTScanModeFull || mode == LGTScanModeIOS26GlassAPIs) {
         LGT_AppendIOS26APISection(lines);
@@ -807,6 +1312,20 @@ NSString *LGT_BuildPageScanReport(UIWindow * _Nullable window) {
         runAndPresent(@"底栏与Flutter参数报告", LGTScanModeBottomFooterAndFlutter);
     }]];
 
+    [sheet addAction:[UIAlertAction actionWithTitle:@"探测 Flutter 类结构与 MethodChannel 日志"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        runAndPresent(@"Flutter 通道与类结构探测报告", LGTScanModeFlutterProbe);
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清空已记录的 Flutter 通道日志"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        LGT_ClearFlutterProbeLogs();
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"探测 iOS 26 液态玻璃 / TabBar API"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull a) {
@@ -879,6 +1398,7 @@ static void LGT_AttachScannerGestureToWindow(UIWindow *window) {
 }
 
 static void LGT_AttachScannerToAllActiveWindows(void) {
+    LGT_InstallFlutterProbeHooksIfAvailable();
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
@@ -893,11 +1413,13 @@ static void LGT_AttachScannerToAllActiveWindows(void) {
 void LGT_InstallPageScanner(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        LGT_InstallFlutterProbeHooksIfAvailable();
         id keyToken = [[NSNotificationCenter defaultCenter]
             addObserverForName:UIWindowDidBecomeKeyNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification * _Nonnull note) {
+            LGT_InstallFlutterProbeHooksIfAvailable();
             if ([note.object isKindOfClass:[UIWindow class]]) {
                 LGT_AttachScannerGestureToWindow((UIWindow *)note.object);
             }
