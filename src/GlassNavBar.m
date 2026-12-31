@@ -147,7 +147,138 @@ void LGT_ApplyLiquidGlassToNavigationBar(UINavigationBar *navBar) {
     LGT_EnsureGlassViewOnBar(navBar, UIEdgeInsetsMake(2.0, 12.0, 4.0, 12.0));
 }
 
-#pragma mark - 内容区延伸到底部（实现悬浮玻璃穿透）
+#pragma mark - 内容区延伸到底部与底栏背景清理
+
+static BOOL LGT_IsNonClearColor(UIColor *color) {
+    if (!color) return NO;
+    CGColorRef cg = color.CGColor;
+    if (!cg) return NO;
+    return CGColorGetAlpha(cg) > 0.01;
+}
+
+static BOOL LGT_ClassNameContainsIgnoreCase(Class cls, NSString *needle) {
+    if (!cls || needle.length == 0) return NO;
+    NSString *name = NSStringFromClass(cls);
+    return [name rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+static BOOL LGT_IsHorizontalPagingContainerScrollView(UIScrollView *sv) {
+    if (!sv) return NO;
+    if (sv.pagingEnabled) return YES;
+    if (sv.contentSize.width > sv.bounds.size.width * 1.2 &&
+        sv.contentSize.height <= sv.bounds.size.height + 1.0) {
+        return YES;
+    }
+    CGFloat halfW = sv.bounds.size.width * 0.5;
+    for (UIView *sub in sv.subviews) {
+        if ([sub.nextResponder isKindOfClass:[UIViewController class]] ||
+            (halfW > 1.0 && fabs(sub.frame.origin.x) >= halfW)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL LGT_ShouldSkipDescendingForExtension(UIView *view) {
+    if (!view) return YES;
+    if ([view isKindOfClass:[UIControl class]] ||
+        [view isKindOfClass:[UILabel class]] ||
+        [view isKindOfClass:[UIImageView class]] ||
+        [view isKindOfClass:[UIVisualEffectView class]] ||
+        [view isKindOfClass:[UITableView class]] ||
+        [view isKindOfClass:[UICollectionView class]] ||
+        [view isKindOfClass:[UITableViewCell class]] ||
+        [view isKindOfClass:[UICollectionViewCell class]]) {
+        return YES;
+    }
+    if ([view isKindOfClass:[UIScrollView class]]) {
+        return !LGT_IsHorizontalPagingContainerScrollView((UIScrollView *)view);
+    }
+    if (LGT_ClassNameContainsIgnoreCase([view class], @"FlutterView") ||
+        LGT_ClassNameContainsIgnoreCase([view class], @"WKWebView")) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL LGT_ViewContainsProtectedContent(UIView *view, NSUInteger depth, NSUInteger *visited) {
+    if (!view || depth > 5) return NO;
+    if (visited) {
+        (*visited)++;
+        if (*visited > 24) return YES;
+    }
+    if (view.tag == LGTNativeTabBarTag || view.tag == LGTGlassViewTag) return YES;
+    if ([view.nextResponder isKindOfClass:[UIViewController class]]) return YES;
+    if ([view isKindOfClass:[UIScrollView class]] ||
+        [view isKindOfClass:[UIControl class]] ||
+        [view isKindOfClass:[UILabel class]] ||
+        LGT_ClassNameContainsIgnoreCase([view class], @"QKCloudHomeBottomBar") ||
+        LGT_ClassNameContainsIgnoreCase([view class], @"Flutter") ||
+        LGT_ClassNameContainsIgnoreCase([view class], @"WKWebView")) {
+        return YES;
+    }
+    if (view.gestureRecognizers.count > 0) return YES;
+
+    for (UIView *sub in view.subviews) {
+        if (sub.hidden || sub.alpha <= 0.01) continue;
+        if (LGT_ViewContainsProtectedContent(sub, depth + 1, visited)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL LGT_ViewHasVisualFill(UIView *view, NSUInteger depth) {
+    if (!view || depth > 3) return NO;
+    if (view.opaque ||
+        LGT_IsNonClearColor(view.backgroundColor) ||
+        (view.layer.backgroundColor != NULL && CGColorGetAlpha(view.layer.backgroundColor) > 0.01) ||
+        [view isKindOfClass:[UIVisualEffectView class]] ||
+        [view isKindOfClass:[UIImageView class]]) {
+        return YES;
+    }
+    for (CALayer *layer in view.layer.sublayers) {
+        if (layer.hidden || layer.opacity <= 0.01f) continue;
+        if (!(layer.delegate && [layer.delegate isKindOfClass:[UIView class]])) {
+            return YES;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (!sub.hidden && sub.alpha > 0.01 && LGT_ViewHasVisualFill(sub, depth + 1)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL LGT_ViewLooksLikeBottomFooterBackground(UIView *view, UIView *bar, UIView *parent) {
+    if (!view || !bar || !parent || view == bar) return NO;
+    if (view.hidden || view.alpha <= 0.01) return NO;
+    if (view.tag == LGTNativeTabBarTag || view.tag == LGTGlassViewTag) return NO;
+
+    CGFloat parentW = parent.bounds.size.width;
+    CGFloat barY = bar.frame.origin.y;
+    CGFloat barH = bar.bounds.size.height;
+    CGRect f = [view convertRect:view.bounds toView:parent];
+
+    if (f.size.width < parentW * 0.85) return NO;
+
+    BOOL isEdgeHairline = (f.size.height <= 4.0 && f.origin.y >= barY - 4.0 && f.origin.y <= barY + 4.0);
+    BOOL overlapsBottomBar = (f.origin.y >= barY - 24.0 && CGRectGetMaxY(f) >= barY + 12.0 && f.size.height <= barH + 36.0);
+    if (!isEdgeHairline && !overlapsBottomBar) return NO;
+
+    NSUInteger visited = 0;
+    if (LGT_ViewContainsProtectedContent(view, 0, &visited)) return NO;
+    return LGT_ViewHasVisualFill(view, 0);
+}
+
+static void LGT_HideFooterBackgroundView(UIView *view) {
+    if (!view) return;
+    LGT_MakeTransparent(view);
+    view.hidden = YES;
+    view.alpha = 0.0;
+    view.userInteractionEnabled = NO;
+}
 
 static BOOL LGT_ConstraintTargetsBottomOfView(NSLayoutConstraint *c, UIView *view) {
     if (c.firstItem == view && c.firstAttribute == NSLayoutAttributeBottom) return YES;
@@ -158,19 +289,27 @@ static BOOL LGT_ConstraintTargetsBottomOfView(NSLayoutConstraint *c, UIView *vie
 static BOOL LGT_ConstraintIsRelevantBottomLimit(NSLayoutConstraint *c,
                                                 UIView *contentSib,
                                                 UIView *bar,
+                                                UIView *container,
                                                 UIView *parent) {
     if (!c.active || !LGT_ConstraintTargetsBottomOfView(c, contentSib)) return NO;
     id other = (c.firstItem == contentSib) ? c.secondItem : c.firstItem;
     NSLayoutAttribute otherAttr = (c.firstItem == contentSib) ? c.secondAttribute : c.firstAttribute;
 
     if (other == bar && otherAttr == NSLayoutAttributeTop) return YES;
-    if (other == parent && otherAttr == NSLayoutAttributeBottom && fabs(c.constant) >= 20.0) return YES;
-    if (other == parent.safeAreaLayoutGuide && otherAttr == NSLayoutAttributeBottom) return YES;
+    if ((other == container || other == parent) &&
+        otherAttr == NSLayoutAttributeBottom &&
+        fabs(c.constant) >= 20.0) {
+        return YES;
+    }
+    if ((other == container.safeAreaLayoutGuide || other == parent.safeAreaLayoutGuide) &&
+        otherAttr == NSLayoutAttributeBottom) {
+        return YES;
+    }
     return NO;
 }
 
 static void LGT_AdjustScrollViewsInside(UIView *bar, UIView *root, CGFloat deltaH, NSUInteger depth) {
-    if (!bar || !root || depth > 3 || deltaH < 20.0) return;
+    if (!bar || !root || depth > 4 || deltaH < 20.0) return;
     NSMapTable<UIScrollView *, NSNumber *> *adjusted = objc_getAssociatedObject(bar, kLGTSavedScrollInsetsKey);
     if (!adjusted) {
         adjusted = [NSMapTable weakToStrongObjectsMapTable];
@@ -179,18 +318,20 @@ static void LGT_AdjustScrollViewsInside(UIView *bar, UIView *root, CGFloat delta
 
     if ([root isKindOfClass:[UIScrollView class]]) {
         UIScrollView *sv = (UIScrollView *)root;
-        if (![adjusted objectForKey:sv] && sv.contentInset.bottom < deltaH * 0.5) {
-            [adjusted setObject:@YES forKey:sv];
+        if (!LGT_IsHorizontalPagingContainerScrollView(sv)) {
+            if (![adjusted objectForKey:sv] && sv.contentInset.bottom < deltaH * 0.5) {
+                [adjusted setObject:@YES forKey:sv];
 
-            UIEdgeInsets newInset = sv.contentInset;
-            newInset.bottom = MAX(newInset.bottom, deltaH);
-            sv.contentInset = newInset;
+                UIEdgeInsets newInset = sv.contentInset;
+                newInset.bottom = MAX(newInset.bottom, deltaH);
+                sv.contentInset = newInset;
 
-            UIEdgeInsets newInd = sv.verticalScrollIndicatorInsets;
-            newInd.bottom = MAX(newInd.bottom, deltaH);
-            sv.verticalScrollIndicatorInsets = newInd;
+                UIEdgeInsets newInd = sv.verticalScrollIndicatorInsets;
+                newInd.bottom = MAX(newInd.bottom, deltaH);
+                sv.verticalScrollIndicatorInsets = newInd;
+            }
+            return;
         }
-        return;
     }
 
     for (UIView *sub in root.subviews) {
@@ -202,39 +343,86 @@ static void LGT_AdjustScrollViewsInside(UIView *bar, UIView *root, CGFloat delta
     }
 }
 
-static BOOL LGT_RelaxBottomConstraintsForView(UIView *view, UIView *bar, UIView *container, CGFloat barY) {
-    if (view.translatesAutoresizingMaskIntoConstraints) return NO;
+static BOOL LGT_RelaxBottomConstraintsForView(UIView *view, UIView *bar, UIView *parent, CGFloat barY) {
+    if (!view || view.translatesAutoresizingMaskIntoConstraints) return NO;
     BOOL changed = NO;
 
-    for (NSLayoutConstraint *c in [container.constraints copy]) {
-        if (!LGT_ConstraintIsRelevantBottomLimit(c, view, bar, container)) continue;
-        id other = (c.firstItem == view) ? c.secondItem : c.firstItem;
-        NSLayoutAttribute otherAttr = (c.firstItem == view) ? c.secondAttribute : c.firstAttribute;
+    UIView *container = view.superview;
+    NSUInteger hops = 0;
+    while (container && hops < 6) {
+        for (NSLayoutConstraint *c in [container.constraints copy]) {
+            if (LGT_ConstraintIsRelevantBottomLimit(c, view, bar, container, parent)) {
+                id other = (c.firstItem == view) ? c.secondItem : c.firstItem;
+                NSLayoutAttribute otherAttr = (c.firstItem == view) ? c.secondAttribute : c.firstAttribute;
 
-        if (other == container && otherAttr == NSLayoutAttributeBottom) {
-            c.constant = 0.0;
-        } else {
-            NSLayoutConstraint *replacement = [view.bottomAnchor constraintEqualToAnchor:container.bottomAnchor];
-            replacement.priority = c.priority;
-            c.active = NO;
-            replacement.active = YES;
+                if (other == container && otherAttr == NSLayoutAttributeBottom) {
+                    if (fabs(c.constant) > 0.5) {
+                        c.constant = 0.0;
+                        changed = YES;
+                    }
+                } else {
+                    NSLayoutConstraint *replacement = [view.bottomAnchor constraintEqualToAnchor:container.bottomAnchor];
+                    replacement.priority = c.priority;
+                    c.active = NO;
+                    replacement.active = YES;
+                    changed = YES;
+                }
+                continue;
+            }
+
+            if (c.active &&
+                c.firstAttribute == NSLayoutAttributeHeight &&
+                c.secondAttribute == NSLayoutAttributeHeight &&
+                ((c.firstItem == view && c.secondItem == container) ||
+                 (c.firstItem == container && c.secondItem == view)) &&
+                fabs(c.constant) >= 20.0) {
+                NSLayoutConstraint *replacement = [view.bottomAnchor constraintEqualToAnchor:container.bottomAnchor];
+                replacement.priority = c.priority;
+                c.active = NO;
+                replacement.active = YES;
+                changed = YES;
+            }
         }
-        changed = YES;
+
+        if (container == parent) break;
+        container = container.superview;
+        hops++;
     }
 
-    for (NSLayoutConstraint *c in [view.constraints copy]) {
-        if (!c.active || c.firstItem != view || c.firstAttribute != NSLayoutAttributeHeight || c.secondItem != nil) {
-            continue;
-        }
-        if (fabs(c.constant - barY) <= 6.0) {
-            NSLayoutConstraint *replacement = [view.bottomAnchor constraintEqualToAnchor:container.bottomAnchor];
-            c.active = NO;
-            replacement.active = YES;
-            changed = YES;
+    UIView *anchorTarget = view.superview ?: parent;
+    if (anchorTarget) {
+        CGRect frameInParent = parent ? [view convertRect:view.bounds toView:parent] : view.frame;
+        CGFloat expectedClippedH = barY - frameInParent.origin.y;
+        for (NSLayoutConstraint *c in [view.constraints copy]) {
+            if (!c.active || c.firstItem != view || c.firstAttribute != NSLayoutAttributeHeight || c.secondItem != nil) {
+                continue;
+            }
+            if (expectedClippedH > 20.0 && fabs(c.constant - expectedClippedH) <= 10.0) {
+                NSLayoutConstraint *replacement = [view.bottomAnchor constraintEqualToAnchor:anchorTarget.bottomAnchor];
+                replacement.priority = c.priority;
+                c.active = NO;
+                replacement.active = YES;
+                changed = YES;
+            }
         }
     }
 
     return changed;
+}
+
+static void LGT_ScheduleFlutterViewportMetricsSync(UIView *view) {
+    if (!view) return;
+    SEL updateSel = NSSelectorFromString(@"updateViewportMetricsIfNeeded");
+    UIResponder *resp = view.nextResponder;
+    if (!resp || ![resp respondsToSelector:updateSel]) return;
+
+    __weak id weakResp = resp;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id strongResp = weakResp;
+        if (strongResp && [strongResp respondsToSelector:updateSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(strongResp, updateSel);
+        }
+    });
 }
 
 static void LGT_ExtendContentBehindBar(UIView *bar) {
@@ -248,37 +436,62 @@ static void LGT_ExtendContentBehindBar(UIView *bar) {
     if (parentW <= 40.0 || parentH <= 80.0 || barY <= 40.0) return;
 
     BOOL changedLayout = NO;
-    for (UIView *sib in parent.subviews) {
+    for (UIView *sib in [parent.subviews copy]) {
         if (sib == bar || sib.hidden || sib.alpha <= 0.01) continue;
-        if (sib.frame.origin.y > 2.0 || sib.frame.size.width < parentW * 0.9 || sib.frame.size.height < barY - 6.0) {
+
+        if (LGT_ViewLooksLikeBottomFooterBackground(sib, bar, parent)) {
+            LGT_HideFooterBackgroundView(sib);
+            continue;
+        }
+
+        CGFloat sibMaxY = CGRectGetMaxY(sib.frame);
+        if (sib.frame.size.width < parentW * 0.85 ||
+            sib.frame.origin.y >= barY - 30.0 ||
+            sibMaxY < barY - 12.0) {
             continue;
         }
 
         if (LGT_RelaxBottomConstraintsForView(sib, bar, parent, barY)) {
             changedLayout = YES;
         }
-        if (fabs(sib.frame.size.height - parentH) > 1.0) {
+        CGFloat sibTargetH = parentH - sib.frame.origin.y;
+        if (sibTargetH > sib.frame.size.height + 1.0) {
             CGRect f = sib.frame;
-            f.size.height = parentH;
+            f.size.height = sibTargetH;
             sib.frame = f;
         }
 
-        // 检查内部 1~2 层贴顶铺满宽但停在 barY 的原生子视图
+        // 检查内部嵌套容器（如水平 Tab 容器、QKCloudFlutterTabViewController / FlutterView），避免被首页子树耗尽遍历额度
         NSMutableArray<UIView *> *queue = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *depths = [NSMutableArray array];
         for (UIView *sub in sib.subviews) {
-            if (!sub.hidden && sub.alpha > 0.01) [queue addObject:sub];
+            if (!sub.hidden && sub.alpha > 0.01) {
+                [queue addObject:sub];
+                [depths addObject:@1];
+            }
         }
+
         NSUInteger inspected = 0;
-        while (queue.count > 0 && inspected < 12) {
+        while (queue.count > 0 && inspected < 96) {
             UIView *nv = queue.firstObject;
+            NSUInteger depth = depths.firstObject.unsignedIntegerValue;
             [queue removeObjectAtIndex:0];
+            [depths removeObjectAtIndex:0];
             inspected++;
 
+            if (LGT_ViewLooksLikeBottomFooterBackground(nv, bar, parent)) {
+                LGT_HideFooterBackgroundView(nv);
+                continue;
+            }
+
             CGRect nfInParent = [nv convertRect:nv.bounds toView:parent];
-            if (nfInParent.size.width < parentW * 0.9 || nfInParent.origin.y > 4.0) continue;
+            if (nfInParent.size.width < parentW * 0.85 || nfInParent.origin.y >= barY - 30.0) {
+                continue;
+            }
+
             CGFloat maxY = CGRectGetMaxY(nfInParent);
-            if (maxY >= barY - 8.0 && maxY < parentH - 8.0 && nv.superview) {
-                if (LGT_RelaxBottomConstraintsForView(nv, bar, nv.superview, barY)) {
+            if (maxY >= barY - 12.0 && maxY < parentH - 2.0 && nv.superview) {
+                if (LGT_RelaxBottomConstraintsForView(nv, bar, parent, barY)) {
                     changedLayout = YES;
                 }
                 CGFloat targetH = nv.superview.bounds.size.height - nv.frame.origin.y;
@@ -286,11 +499,16 @@ static void LGT_ExtendContentBehindBar(UIView *bar) {
                     CGRect nf = nv.frame;
                     nf.size.height = targetH;
                     nv.frame = nf;
+                    LGT_ScheduleFlutterViewportMetricsSync(nv);
                 }
             }
-            if (maxY >= barY - 8.0) {
+
+            if (maxY >= barY - 12.0 && depth < 6 && !LGT_ShouldSkipDescendingForExtension(nv)) {
                 for (UIView *sub2 in nv.subviews) {
-                    if (!sub2.hidden && sub2.alpha > 0.01) [queue addObject:sub2];
+                    if (!sub2.hidden && sub2.alpha > 0.01) {
+                        [queue addObject:sub2];
+                        [depths addObject:@(depth + 1)];
+                    }
                 }
             }
         }
@@ -309,15 +527,26 @@ static void LGT_HideOriginalBarSubviews(UIView *bar, NSInteger keepTag) {
     bar.opaque = NO;
     bar.backgroundColor = nil;
     bar.layer.backgroundColor = NULL;
+    bar.layer.shadowOpacity = 0.0f;
+    bar.layer.shadowPath = NULL;
     bar.userInteractionEnabled = YES;
     bar.clipsToBounds = NO;
 
-    for (UIView *sub in bar.subviews) {
+    for (UIView *sub in [bar.subviews copy]) {
         if (sub.tag == keepTag) continue;
         LGT_MakeTransparent(sub);
         sub.hidden = YES;
         sub.alpha = 0.0;
         sub.userInteractionEnabled = NO;
+    }
+
+    for (CALayer *layer in [bar.layer.sublayers copy]) {
+        if (layer.delegate && [layer.delegate isKindOfClass:[UIView class]]) {
+            continue;
+        }
+        layer.hidden = YES;
+        layer.opacity = 0.0f;
+        layer.backgroundColor = NULL;
     }
 }
 
@@ -666,7 +895,20 @@ static void LGT_ScheduleDelayedSync(UIView *hostBar, const double *delays, size_
 
 #pragma mark - QKCloudHomeBottomBar 核心适配
 
+static void LGT_ApplyLiquidGlassToQKBottomBarImpl(UIView *bar);
+
 void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar) {
+    static BOOL sInApply = NO;
+    if (sInApply) return;
+    sInApply = YES;
+    @try {
+        LGT_ApplyLiquidGlassToQKBottomBarImpl(bar);
+    } @finally {
+        sInApply = NO;
+    }
+}
+
+static void LGT_ApplyLiquidGlassToQKBottomBarImpl(UIView *bar) {
     if (!bar || bar.bounds.size.width <= 40.0 || bar.bounds.size.height <= 20.0) {
         return;
     }
