@@ -21,11 +21,29 @@ void LGT_ApplyLiquidGlassToNavigationBar(UINavigationBar *navBar);
 /// 为自定义底栏 QKCloudHomeBottomBar 替换为系统原生 iOS 26+ Liquid Glass UITabBar。
 void LGT_ApplyLiquidGlassToQKBottomBar(UIView *bar);
 
-/// 将首页悬浮「+」号按钮（QKFloatingBallButton）改造为液态玻璃圆形按钮。
+/// 将首页悬浮「+」号按钮（QKFloatingBallButton）改造为液态玻璃圆形按钮，并同步原背景色与加号色。
 void LGT_ApplyLiquidGlassToFloatingPlusButton(UIButton *button);
 
 /// 更新液态玻璃「+」号按钮按压态缩放反馈。
 void LGT_UpdateFloatingPlusHighlight(UIButton *button, BOOL highlighted);
+
+/// 悬浮「+」号按钮布局/入窗时记录静息位置并同步样式。
+void LGT_HandleFloatingPlusDidLayoutOrMove(UIButton *button, UIView * _Nullable bar);
+
+/// 悬浮「+」号按钮图片更新时重采样背景色并同步收起态按钮外观。
+void LGT_HandleFloatingPlusImageUpdated(UIButton *button, UIView * _Nullable bar);
+
+/// 悬浮「+」号按钮发生位移/形变时，与底栏收起/展开动画保持实时同步。
+void LGT_HandleFloatingPlusGeometryChanged(UIButton *button, UIView * _Nullable bar);
+
+/// 判断并覆写原生「+」号按钮在底栏接管/动画期间的 alpha，防止原生位移闪烁。
+BOOL LGT_ShouldOverrideFloatingPlusAlpha(UIButton *button, CGFloat requestedAlpha, CGFloat *outEffectiveAlpha);
+
+/// 悬浮「+」号按钮透明度变化时，同步触发或解除底栏收起。
+void LGT_HandleFloatingPlusAlphaChanged(UIButton *button, UIView * _Nullable bar, CGFloat requestedAlpha);
+
+/// 悬浮「+」号按钮显隐变化时同步底栏状态。
+void LGT_HandleFloatingPlusVisibilityChanged(UIButton *button, UIView * _Nullable bar);
 
 /// 当前自定义底栏是否处于「滑动收起（左首页、右加号）」状态。
 BOOL LGT_IsQKBottomBarCollapsed(UIView *bar);

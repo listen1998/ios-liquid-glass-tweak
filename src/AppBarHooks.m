@@ -14,6 +14,12 @@ static void (*gOrigFloatingBallLayout)(UIButton *, SEL) = NULL;
 static void (*gOrigFloatingBallDidMoveToWindow)(UIButton *, SEL) = NULL;
 static void (*gOrigFloatingBallSetImage)(UIButton *, SEL, UIImage *, UIControlState) = NULL;
 static void (*gOrigFloatingBallSetHighlighted)(UIButton *, SEL, BOOL) = NULL;
+static void (*gOrigFloatingBallSetFrame)(UIButton *, SEL, CGRect) = NULL;
+static void (*gOrigFloatingBallSetCenter)(UIButton *, SEL, CGPoint) = NULL;
+static void (*gOrigFloatingBallSetTransform)(UIButton *, SEL, CGAffineTransform) = NULL;
+static void (*gOrigFloatingBallSetAlpha)(UIButton *, SEL, CGFloat) = NULL;
+static void (*gOrigFloatingBallSetHidden)(UIButton *, SEL, BOOL) = NULL;
+static NSInteger gFloatingBallGeomDepth = 0;
 
 static void (*gOrigTableViewLayout)(UITableView *, SEL) = NULL;
 
@@ -115,21 +121,21 @@ static void hook_floatingBall_layoutSubviews(UIButton *self, SEL _cmd) {
     if (gOrigFloatingBallLayout) {
         gOrigFloatingBallLayout(self, _cmd);
     }
-    LGT_ApplyLiquidGlassToFloatingPlusButton(self);
+    LGT_HandleFloatingPlusDidLayoutOrMove(self, LGT_FindAncestorQKBottomBar(self));
 }
 
 static void hook_floatingBall_didMoveToWindow(UIButton *self, SEL _cmd) {
     if (gOrigFloatingBallDidMoveToWindow) {
         gOrigFloatingBallDidMoveToWindow(self, _cmd);
     }
-    LGT_ApplyLiquidGlassToFloatingPlusButton(self);
+    LGT_HandleFloatingPlusDidLayoutOrMove(self, LGT_FindAncestorQKBottomBar(self));
 }
 
 static void hook_floatingBall_setImage(UIButton *self, SEL _cmd, UIImage *image, UIControlState state) {
     if (gOrigFloatingBallSetImage) {
         gOrigFloatingBallSetImage(self, _cmd, image, state);
     }
-    LGT_ApplyLiquidGlassToFloatingPlusButton(self);
+    LGT_HandleFloatingPlusImageUpdated(self, LGT_FindAncestorQKBottomBar(self));
 }
 
 static void hook_floatingBall_setHighlighted(UIButton *self, SEL _cmd, BOOL highlighted) {
@@ -137,6 +143,61 @@ static void hook_floatingBall_setHighlighted(UIButton *self, SEL _cmd, BOOL high
         gOrigFloatingBallSetHighlighted(self, _cmd, highlighted);
     }
     LGT_UpdateFloatingPlusHighlight(self, highlighted);
+}
+
+static void hook_floatingBall_setFrame(UIButton *self, SEL _cmd, CGRect frame) {
+    gFloatingBallGeomDepth++;
+    if (gOrigFloatingBallSetFrame) {
+        gOrigFloatingBallSetFrame(self, _cmd, frame);
+    }
+    gFloatingBallGeomDepth--;
+    if (gFloatingBallGeomDepth == 0) {
+        LGT_HandleFloatingPlusGeometryChanged(self, LGT_FindAncestorQKBottomBar(self));
+    }
+}
+
+static void hook_floatingBall_setCenter(UIButton *self, SEL _cmd, CGPoint center) {
+    gFloatingBallGeomDepth++;
+    if (gOrigFloatingBallSetCenter) {
+        gOrigFloatingBallSetCenter(self, _cmd, center);
+    }
+    gFloatingBallGeomDepth--;
+    if (gFloatingBallGeomDepth == 0) {
+        LGT_HandleFloatingPlusGeometryChanged(self, LGT_FindAncestorQKBottomBar(self));
+    }
+}
+
+static void hook_floatingBall_setTransform(UIButton *self, SEL _cmd, CGAffineTransform transform) {
+    gFloatingBallGeomDepth++;
+    if (gOrigFloatingBallSetTransform) {
+        gOrigFloatingBallSetTransform(self, _cmd, transform);
+    }
+    gFloatingBallGeomDepth--;
+    if (gFloatingBallGeomDepth == 0) {
+        LGT_HandleFloatingPlusGeometryChanged(self, LGT_FindAncestorQKBottomBar(self));
+    }
+}
+
+static void hook_floatingBall_setAlpha(UIButton *self, SEL _cmd, CGFloat alpha) {
+    CGFloat effectiveAlpha = alpha;
+    if (LGT_ShouldOverrideFloatingPlusAlpha(self, alpha, &effectiveAlpha)) {
+        if (gOrigFloatingBallSetAlpha) {
+            [UIView performWithoutAnimation:^{
+                gOrigFloatingBallSetAlpha(self, _cmd, effectiveAlpha);
+                [self.layer removeAnimationForKey:@"opacity"];
+            }];
+        }
+    } else if (gOrigFloatingBallSetAlpha) {
+        gOrigFloatingBallSetAlpha(self, _cmd, effectiveAlpha);
+    }
+    LGT_HandleFloatingPlusAlphaChanged(self, LGT_FindAncestorQKBottomBar(self), alpha);
+}
+
+static void hook_floatingBall_setHidden(UIButton *self, SEL _cmd, BOOL hidden) {
+    if (gOrigFloatingBallSetHidden) {
+        gOrigFloatingBallSetHidden(self, _cmd, hidden);
+    }
+    LGT_HandleFloatingPlusVisibilityChanged(self, LGT_FindAncestorQKBottomBar(self));
 }
 
 static void hook_tableView_layoutSubviews(UITableView *self, SEL _cmd) {
@@ -264,6 +325,46 @@ void LGT_InstallAppBarHooks(void) {
                                       (IMP)hook_floatingBall_setHighlighted,
                                       &origHi)) {
             gOrigFloatingBallSetHighlighted = (void (*)(UIButton *, SEL, BOOL))origHi;
+        }
+
+        IMP origFrame = NULL;
+        if (LGT_SwizzleInstanceMethod(plusBtnCls,
+                                      @selector(setFrame:),
+                                      (IMP)hook_floatingBall_setFrame,
+                                      &origFrame)) {
+            gOrigFloatingBallSetFrame = (void (*)(UIButton *, SEL, CGRect))origFrame;
+        }
+
+        IMP origCenter = NULL;
+        if (LGT_SwizzleInstanceMethod(plusBtnCls,
+                                      @selector(setCenter:),
+                                      (IMP)hook_floatingBall_setCenter,
+                                      &origCenter)) {
+            gOrigFloatingBallSetCenter = (void (*)(UIButton *, SEL, CGPoint))origCenter;
+        }
+
+        IMP origTx = NULL;
+        if (LGT_SwizzleInstanceMethod(plusBtnCls,
+                                      @selector(setTransform:),
+                                      (IMP)hook_floatingBall_setTransform,
+                                      &origTx)) {
+            gOrigFloatingBallSetTransform = (void (*)(UIButton *, SEL, CGAffineTransform))origTx;
+        }
+
+        IMP origAlpha = NULL;
+        if (LGT_SwizzleInstanceMethod(plusBtnCls,
+                                      @selector(setAlpha:),
+                                      (IMP)hook_floatingBall_setAlpha,
+                                      &origAlpha)) {
+            gOrigFloatingBallSetAlpha = (void (*)(UIButton *, SEL, CGFloat))origAlpha;
+        }
+
+        IMP origHid = NULL;
+        if (LGT_SwizzleInstanceMethod(plusBtnCls,
+                                      @selector(setHidden:),
+                                      (IMP)hook_floatingBall_setHidden,
+                                      &origHid)) {
+            gOrigFloatingBallSetHidden = (void (*)(UIButton *, SEL, BOOL))origHid;
         }
     }
 

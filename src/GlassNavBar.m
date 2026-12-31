@@ -1,4 +1,5 @@
 #import "GlassNavBar.h"
+#import <math.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <string.h>
@@ -13,6 +14,9 @@ static const void *kLGTSavedScrollInsetsKey = &kLGTSavedScrollInsetsKey;
 static const void *kLGTPlusGlassViewKey = &kLGTPlusGlassViewKey;
 static const void *kLGTPlusIconViewKey = &kLGTPlusIconViewKey;
 static const void *kLGTPlusStyleKey = &kLGTPlusStyleKey;
+static const void *kLGTPlusSampledImageKey = &kLGTPlusSampledImageKey;
+static const void *kLGTPlusSampledBgColorKey = &kLGTPlusSampledBgColorKey;
+static const void *kLGTPlusSampledFgColorKey = &kLGTPlusSampledFgColorKey;
 static const void *kLGTCollapsedPillKey = &kLGTCollapsedPillKey;
 static const void *kLGTCollapsedPillIconKey = &kLGTCollapsedPillIconKey;
 static const void *kLGTCollapsedPillTitleKey = &kLGTCollapsedPillTitleKey;
@@ -23,9 +27,14 @@ static const void *kLGTCollapsedPlusHandlerKey = &kLGTCollapsedPlusHandlerKey;
 static const void *kLGTBarCollapsedKey = &kLGTBarCollapsedKey;
 static const void *kLGTCachedPlatterRectKey = &kLGTCachedPlatterRectKey;
 static const void *kLGTScrollCollapseStateKey = &kLGTScrollCollapseStateKey;
+static const void *kLGTHomeScrollBoxKey = &kLGTHomeScrollBoxKey;
 static const void *kLGTInCollapseAnimKey = &kLGTInCollapseAnimKey;
 static const void *kLGTAnimGenKey = &kLGTAnimGenKey;
 static const void *kLGTDidHideOriginalPlusKey = &kLGTDidHideOriginalPlusKey;
+static const void *kLGTRestPlusCenterKey = &kLGTRestPlusCenterKey;
+static const void *kLGTPillExpandGraceUntilKey = &kLGTPillExpandGraceUntilKey;
+
+static NSInteger gLGTInternalPlusUpdateDepth = 0;
 
 BOOL LGT_IsNativeLiquidGlassAvailable(void) {
     if (@available(iOS 26.0, *)) {
@@ -35,7 +44,7 @@ BOOL LGT_IsNativeLiquidGlassAvailable(void) {
     return NO;
 }
 
-static UIVisualEffect *LGT_CreateGlassEffect(void) {
+static UIVisualEffect *LGT_CreateTintedGlassEffect(UIColor * _Nullable tintColor) {
     if (UIAccessibilityIsReduceTransparencyEnabled()) {
         return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial];
     }
@@ -45,6 +54,9 @@ static UIVisualEffect *LGT_CreateGlassEffect(void) {
         if (@available(iOS 26.0, *)) {
             UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
             effect.interactive = YES;
+            if (tintColor) {
+                effect.tintColor = tintColor;
+            }
             return effect;
         }
 #else
@@ -59,6 +71,11 @@ static UIVisualEffect *LGT_CreateGlassEffect(void) {
                 typedef void (*SetBoolIMP)(id, SEL, BOOL);
                 ((SetBoolIMP)objc_msgSend)(effect, setInteractiveSel, YES);
             }
+            SEL setTintSel = @selector(setTintColor:);
+            if (tintColor && effect && [effect respondsToSelector:setTintSel]) {
+                typedef void (*SetColorIMP)(id, SEL, id);
+                ((SetColorIMP)objc_msgSend)(effect, setTintSel, tintColor);
+            }
             if ([effect isKindOfClass:[UIVisualEffect class]]) {
                 return (UIVisualEffect *)effect;
             }
@@ -67,6 +84,10 @@ static UIVisualEffect *LGT_CreateGlassEffect(void) {
     }
 
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+}
+
+static UIVisualEffect *LGT_CreateGlassEffect(void) {
+    return LGT_CreateTintedGlassEffect(nil);
 }
 
 static void LGT_MakeTransparent(UIView *target) {
@@ -897,10 +918,18 @@ static void LGT_ScheduleDelayedSync(UIView *hostBar, const double *delays, size_
     }
 }
 
+@interface LGTWeakScrollBox : NSObject
+@property (nonatomic, weak) UIScrollView *scrollView;
+@end
+
+@implementation LGTWeakScrollBox
+@end
+
 @interface LGTScrollCollapseState : NSObject
 @property (nonatomic, assign) BOOL initialized;
 @property (nonatomic, assign) BOOL wasDragging;
 @property (nonatomic, assign) CGFloat lastOffsetY;
+@property (nonatomic, assign) CGFloat lastDeltaY;
 @property (nonatomic, assign) CGFloat accumDelta;
 @end
 
@@ -916,8 +945,13 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated);
 @implementation LGTCollapsedPillTapHandler
 - (void)handleTap:(UITapGestureRecognizer *)gr {
     (void)gr;
-    if (self.hostBar) {
-        LGT_SetHomeBarCollapsed(self.hostBar, NO, YES);
+    UIView *bar = self.hostBar;
+    if (bar) {
+        objc_setAssociatedObject(bar,
+                                 kLGTPillExpandGraceUntilKey,
+                                 @(CACurrentMediaTime() + 0.65),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        LGT_SetHomeBarCollapsed(bar, NO, YES);
     }
 }
 @end
@@ -989,7 +1023,128 @@ static CGFloat LGT_FloatingPlusCircleSide(UIButton *button) {
     return MIN(MAX(minDim - 10.0, 48.0), 60.0);
 }
 
-void LGT_ApplyLiquidGlassToFloatingPlusButton(UIButton *button) {
+static UIImage * _Nullable LGT_ExtractFloatingPlusImage(UIButton *button) {
+    if (!button) return nil;
+    UIImage *img = [button imageForState:UIControlStateNormal] ?: button.currentImage;
+    if (img) return img;
+    for (UIView *sub in button.subviews) {
+        if (sub.tag == LGTPlusGlassViewTag) continue;
+        if ([sub isKindOfClass:[UIImageView class]]) {
+            UIImage *candidate = ((UIImageView *)sub).image;
+            if (candidate) return candidate;
+        }
+    }
+    return nil;
+}
+
+static void LGT_SampleFloatingPlusColors(UIImage * _Nullable image,
+                                         UITraitCollection * _Nullable traits,
+                                         UIColor * _Nullable * _Nullable outBgColor,
+                                         UIColor * _Nullable * _Nullable outPlusColor) {
+    if (outBgColor) *outBgColor = nil;
+    if (outPlusColor) *outPlusColor = nil;
+    if (!image) return;
+
+    UIImage *resolvedImg = image;
+    if (image.imageAsset && traits) {
+        UIImage *traitImg = [image.imageAsset imageWithTraitCollection:traits];
+        if (traitImg) {
+            resolvedImg = traitImg;
+        }
+    }
+    CGImageRef cgImg = resolvedImg.CGImage;
+    if (!cgImg) return;
+
+    const size_t size = 48;
+    uint8_t pixels[48 * 48 * 4];
+    memset(pixels, 0, sizeof(pixels));
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return;
+    CGContextRef ctx = CGBitmapContextCreate(pixels,
+                                             size,
+                                             size,
+                                             8,
+                                             size * 4,
+                                             cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return;
+
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)size, (CGFloat)size), cgImg);
+    CGContextRelease(ctx);
+
+    static const CGFloat kAngles[8] = {
+        0.610865, 0.959931, 2.181662, 2.530727,
+        3.752458, 4.101524, 5.323254, 5.672320
+    };
+    CGFloat radius = 0.25 * (CGFloat)size;
+    CGFloat mid = ((CGFloat)size - 1.0) * 0.5;
+
+    CGFloat sumR = 0.0, sumG = 0.0, sumB = 0.0;
+    NSUInteger bgCount = 0;
+    for (NSUInteger i = 0; i < 8; i++) {
+        NSInteger px = (NSInteger)llround(mid + cos(kAngles[i]) * radius);
+        NSInteger py = (NSInteger)llround(mid + sin(kAngles[i]) * radius);
+        if (px < 0 || px >= (NSInteger)size || py < 0 || py >= (NSInteger)size) continue;
+        const uint8_t *p = &pixels[(py * (NSInteger)size + px) * 4];
+        if (p[3] < 128) continue;
+        CGFloat a = (CGFloat)p[3] / 255.0;
+        CGFloat r = MIN(((CGFloat)p[0] / 255.0) / a, 1.0);
+        CGFloat g = MIN(((CGFloat)p[1] / 255.0) / a, 1.0);
+        CGFloat b = MIN(((CGFloat)p[2] / 255.0) / a, 1.0);
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        bgCount++;
+    }
+
+    UIColor *bgColor = nil;
+    CGFloat bgR = 0.5, bgG = 0.5, bgB = 0.5, bgLum = 0.5;
+    if (bgCount > 0) {
+        bgR = sumR / (CGFloat)bgCount;
+        bgG = sumG / (CGFloat)bgCount;
+        bgB = sumB / (CGFloat)bgCount;
+        bgLum = 0.2126 * bgR + 0.7152 * bgG + 0.0722 * bgB;
+        bgColor = [UIColor colorWithRed:bgR green:bgG blue:bgB alpha:1.0];
+    }
+
+    UIColor *plusColor = nil;
+    CGFloat bestDistSq = -1.0;
+    CGFloat bestR = 0.0, bestG = 0.0, bestB = 0.0;
+    NSInteger c = (NSInteger)(size / 2);
+    for (NSInteger dy = -1; dy <= 1; dy++) {
+        for (NSInteger dx = -1; dx <= 1; dx++) {
+            const uint8_t *p = &pixels[((c + dy) * (NSInteger)size + (c + dx)) * 4];
+            if (p[3] < 160) continue;
+            CGFloat a = (CGFloat)p[3] / 255.0;
+            CGFloat r = MIN(((CGFloat)p[0] / 255.0) / a, 1.0);
+            CGFloat g = MIN(((CGFloat)p[1] / 255.0) / a, 1.0);
+            CGFloat b = MIN(((CGFloat)p[2] / 255.0) / a, 1.0);
+            CGFloat dr = r - bgR;
+            CGFloat dg = g - bgG;
+            CGFloat db = b - bgB;
+            CGFloat distSq = dr * dr + dg * dg + db * db;
+            if (distSq > bestDistSq) {
+                bestDistSq = distSq;
+                bestR = r;
+                bestG = g;
+                bestB = b;
+            }
+        }
+    }
+    if (bestDistSq >= 0.08) {
+        plusColor = [UIColor colorWithRed:bestR green:bestG blue:bestB alpha:1.0];
+    } else if (bgColor) {
+        plusColor = (bgLum < 0.58) ? [UIColor whiteColor] : [UIColor labelColor];
+    }
+
+    if (outBgColor) *outBgColor = bgColor;
+    if (outPlusColor) *outPlusColor = plusColor;
+}
+
+static void LGT_ApplyLiquidGlassToFloatingPlusButtonWithSource(UIButton *button, UIButton * _Nullable colorSourceButton) {
     if (!button || button.bounds.size.width < 24.0 || button.bounds.size.height < 24.0) return;
 
     button.opaque = NO;
@@ -1016,13 +1171,61 @@ void LGT_ApplyLiquidGlassToFloatingPlusButton(UIButton *button) {
         layer.backgroundColor = NULL;
     }
 
+    UIColor *sampledBg = nil;
+    UIColor *sampledFg = nil;
+    if (colorSourceButton) {
+        sampledBg = objc_getAssociatedObject(colorSourceButton, kLGTPlusSampledBgColorKey);
+        sampledFg = objc_getAssociatedObject(colorSourceButton, kLGTPlusSampledFgColorKey);
+    }
+    if (!sampledBg) {
+        UIImage *origImg = LGT_ExtractFloatingPlusImage(colorSourceButton ?: button);
+        UIUserInterfaceStyle uiStyle = (colorSourceButton ?: button).traitCollection.userInterfaceStyle;
+        NSString *lastImgToken = objc_getAssociatedObject(button, kLGTPlusSampledImageKey);
+        UIImage *resolvedImg = origImg;
+        if (origImg.imageAsset && (colorSourceButton ?: button).traitCollection) {
+            UIImage *traitImg = [origImg.imageAsset imageWithTraitCollection:(colorSourceButton ?: button).traitCollection];
+            if (traitImg) resolvedImg = traitImg;
+        }
+        NSString *curImgToken = origImg
+            ? [NSString stringWithFormat:@"%p_%p_%ld", (__bridge const void *)origImg, (const void *)resolvedImg.CGImage, (long)uiStyle]
+            : nil;
+        if (curImgToken && ![curImgToken isEqualToString:lastImgToken]) {
+            LGT_SampleFloatingPlusColors(origImg, (colorSourceButton ?: button).traitCollection, &sampledBg, &sampledFg);
+            objc_setAssociatedObject(button, kLGTPlusSampledImageKey, curImgToken, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(button, kLGTPlusSampledBgColorKey, sampledBg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(button, kLGTPlusSampledFgColorKey, sampledFg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else {
+            sampledBg = objc_getAssociatedObject(button, kLGTPlusSampledBgColorKey);
+            sampledFg = objc_getAssociatedObject(button, kLGTPlusSampledFgColorKey);
+        }
+    }
+
+    UIColor *effectTint = nil;
+    NSString *colorKey = @"none";
+    if (sampledBg) {
+        CGFloat r = 0.0, g = 0.0, b = 0.0, a = 1.0;
+        [sampledBg getRed:&r green:&g blue:&b alpha:&a];
+        CGFloat lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        CGFloat tintAlpha = (lum > 0.85) ? 0.78 : 0.86;
+        effectTint = [sampledBg colorWithAlphaComponent:tintAlpha];
+        colorKey = [NSString stringWithFormat:@"%ld_%ld_%ld",
+                    (long)llround(r * 255.0),
+                    (long)llround(g * 255.0),
+                    (long)llround(b * 255.0)];
+    }
+
     BOOL reduce = UIAccessibilityIsReduceTransparencyEnabled();
-    NSString *styleKey = reduce ? @"reduce" : @"glass";
+    UIUserInterfaceStyle styleTrait = button.traitCollection.userInterfaceStyle;
+    NSString *styleKey = [NSString stringWithFormat:@"%@_%@_%ld",
+                          reduce ? @"reduce" : @"glass",
+                          colorKey,
+                          (long)styleTrait];
+
     UIVisualEffectView *glassView = objc_getAssociatedObject(button, kLGTPlusGlassViewKey);
     UIImageView *plusIcon = objc_getAssociatedObject(button, kLGTPlusIconViewKey);
 
     if (!glassView) {
-        glassView = [[UIVisualEffectView alloc] initWithEffect:LGT_CreateGlassEffect()];
+        glassView = [[UIVisualEffectView alloc] initWithEffect:LGT_CreateTintedGlassEffect(effectTint)];
         glassView.tag = LGTPlusGlassViewTag;
         glassView.userInteractionEnabled = NO;
         glassView.clipsToBounds = YES;
@@ -1034,7 +1237,7 @@ void LGT_ApplyLiquidGlassToFloatingPlusButton(UIButton *button) {
         UIImage *plusImg = [UIImage systemImageNamed:@"plus" withConfiguration:cfg];
         plusIcon = [[UIImageView alloc] initWithImage:plusImg];
         plusIcon.contentMode = UIViewContentModeCenter;
-        plusIcon.tintColor = [UIColor labelColor];
+        plusIcon.tintColor = sampledFg ?: [UIColor labelColor];
         plusIcon.userInteractionEnabled = NO;
         plusIcon.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         plusIcon.frame = glassView.contentView.bounds;
@@ -1047,7 +1250,7 @@ void LGT_ApplyLiquidGlassToFloatingPlusButton(UIButton *button) {
     } else {
         NSString *lastStyle = objc_getAssociatedObject(button, kLGTPlusStyleKey);
         if (![styleKey isEqualToString:lastStyle]) {
-            glassView.effect = LGT_CreateGlassEffect();
+            glassView.effect = LGT_CreateTintedGlassEffect(effectTint);
             objc_setAssociatedObject(button, kLGTPlusStyleKey, styleKey, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         if (button.subviews.lastObject != glassView) {
@@ -1058,14 +1261,24 @@ void LGT_ApplyLiquidGlassToFloatingPlusButton(UIButton *button) {
     glassView.opaque = NO;
     glassView.backgroundColor = nil;
     glassView.layer.backgroundColor = NULL;
+    if ((reduce || !LGT_IsNativeLiquidGlassAvailable()) && sampledBg) {
+        glassView.contentView.backgroundColor = [sampledBg colorWithAlphaComponent:0.90];
+    } else {
+        glassView.contentView.backgroundColor = nil;
+    }
 
     CGFloat side = LGT_FloatingPlusCircleSide(button);
     glassView.bounds = CGRectMake(0.0, 0.0, side, side);
     glassView.center = CGPointMake(button.bounds.size.width * 0.5, button.bounds.size.height * 0.5);
     glassView.layer.cornerRadius = side * 0.5;
     if (plusIcon) {
+        plusIcon.tintColor = sampledFg ?: [UIColor labelColor];
         plusIcon.frame = glassView.contentView.bounds;
     }
+}
+
+void LGT_ApplyLiquidGlassToFloatingPlusButton(UIButton *button) {
+    LGT_ApplyLiquidGlassToFloatingPlusButtonWithSource(button, nil);
 }
 
 void LGT_UpdateFloatingPlusHighlight(UIButton *button, BOOL highlighted) {
@@ -1157,9 +1370,56 @@ static CGRect LGT_PlatterRectInHostBar(UITabBar * _Nullable nativeBar, UIView *h
 }
 @end
 
-static BOOL LGT_IsHomePageActive(UIView *bar, UITabBar * _Nullable nativeBar, UIButton * _Nullable * _Nullable outPlusBtn) {
-    UIButton *plusBtn = LGT_FindFloatingPlusButtonNearBar(bar);
-    if (outPlusBtn) *outPlusBtn = plusBtn;
+static UIScrollView * _Nullable LGT_FindHomeScrollViewNearBar(UIView *bar) {
+    if (!bar) return nil;
+    LGTWeakScrollBox *box = objc_getAssociatedObject(bar, kLGTHomeScrollBoxKey);
+    if (box && box.scrollView && box.scrollView.window) {
+        return box.scrollView;
+    }
+
+    UIView *root = bar.superview;
+    Class containerCls = NSClassFromString(@"QKCloudHMContainerView");
+    if (!root || !containerCls) return nil;
+
+    NSMutableArray<UIView *> *queue = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *depths = [NSMutableArray array];
+    for (UIView *sub in root.subviews) {
+        if (sub == bar || LGT_IsInjectedViewTag(sub.tag)) continue;
+        [queue addObject:sub];
+        [depths addObject:@1];
+    }
+
+    NSUInteger checked = 0;
+    while (queue.count > 0 && checked < 64) {
+        UIView *v = queue.firstObject;
+        NSUInteger d = depths.firstObject.unsignedIntegerValue;
+        [queue removeObjectAtIndex:0];
+        [depths removeObjectAtIndex:0];
+        checked++;
+
+        if ([v isKindOfClass:[UITableView class]]) {
+            UITableView *tv = (UITableView *)v;
+            if (!tv.hidden && tv.alpha > 0.01 && tv.window &&
+                tv.delegate && [tv.delegate isKindOfClass:containerCls]) {
+                LGTWeakScrollBox *newBox = [[LGTWeakScrollBox alloc] init];
+                newBox.scrollView = tv;
+                objc_setAssociatedObject(bar, kLGTHomeScrollBoxKey, newBox, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                return tv;
+            }
+        }
+        if (d < 4 && ![v isKindOfClass:[UITableView class]]) {
+            for (UIView *sub in v.subviews) {
+                if (!LGT_IsInjectedViewTag(sub.tag)) {
+                    [queue addObject:sub];
+                    [depths addObject:@(d + 1)];
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+static BOOL LGT_IsHomePageActiveWithKnownPlus(UIView *bar, UITabBar * _Nullable nativeBar, UIButton * _Nullable plusBtn) {
     if (!plusBtn || !plusBtn.window || plusBtn.hidden) return NO;
 
     BOOL fadedByUs = [objc_getAssociatedObject(plusBtn, kLGTDidHideOriginalPlusKey) boolValue];
@@ -1202,6 +1462,105 @@ static BOOL LGT_IsHomePageActive(UIView *bar, UITabBar * _Nullable nativeBar, UI
     }
 
     return YES;
+}
+
+static BOOL LGT_IsHomePageActive(UIView *bar, UITabBar * _Nullable nativeBar, UIButton * _Nullable * _Nullable outPlusBtn) {
+    UIButton *plusBtn = LGT_FindFloatingPlusButtonNearBar(bar);
+    if (outPlusBtn) *outPlusBtn = plusBtn;
+    return LGT_IsHomePageActiveWithKnownPlus(bar, nativeBar, plusBtn);
+}
+
+static void LGT_RecordFloatingPlusRestGeometryIfEligible(UIButton * _Nullable button, UIView * _Nullable bar) {
+    if (!button || !bar || !button.window || !button.superview || !bar.superview) return;
+    if (button.bounds.size.width < 24.0 || button.bounds.size.height < 24.0) return;
+    if (bar.bounds.size.width < 40.0 || bar.bounds.size.height < 20.0) return;
+    if (button.hidden || button.alpha <= 0.5 || !CGAffineTransformIsIdentity(button.transform)) return;
+    if ([objc_getAssociatedObject(bar, kLGTBarCollapsedKey) boolValue]) return;
+    if ([objc_getAssociatedObject(bar, kLGTInCollapseAnimKey) boolValue]) return;
+
+    CGPoint centerInBar = [button.superview convertPoint:button.center toView:bar];
+    if (centerInBar.y <= -10.0 && centerInBar.y >= -180.0 && centerInBar.x >= bar.bounds.size.width * 0.5) {
+        objc_setAssociatedObject(button,
+                                 kLGTRestPlusCenterKey,
+                                 [NSValue valueWithCGPoint:button.center],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static void LGT_HideOriginalPlusWithoutAnimation(UIButton * _Nullable button) {
+    if (!button) return;
+    objc_setAssociatedObject(button, kLGTDidHideOriginalPlusKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    gLGTInternalPlusUpdateDepth++;
+    @try {
+        [UIView performWithoutAnimation:^{
+            button.alpha = 0.0;
+            [button.layer removeAnimationForKey:@"opacity"];
+        }];
+    } @finally {
+        gLGTInternalPlusUpdateDepth--;
+    }
+}
+
+static void LGT_RestoreFloatingPlusToRest(UIButton * _Nullable button) {
+    if (!button) return;
+    BOOL didHide = [objc_getAssociatedObject(button, kLGTDidHideOriginalPlusKey) boolValue];
+    NSValue *restVal = objc_getAssociatedObject(button, kLGTRestPlusCenterKey);
+    objc_setAssociatedObject(button, kLGTDidHideOriginalPlusKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    gLGTInternalPlusUpdateDepth++;
+    @try {
+        [UIView performWithoutAnimation:^{
+            if (restVal && button.superview) {
+                CGPoint restCenter = [restVal CGPointValue];
+                if (!CGAffineTransformIsIdentity(button.transform)) {
+                    button.transform = CGAffineTransformIdentity;
+                }
+                if (fabs(button.center.x - restCenter.x) > 0.5 || fabs(button.center.y - restCenter.y) > 0.5) {
+                    button.center = restCenter;
+                }
+            }
+            if (didHide) {
+                button.alpha = 1.0;
+            }
+            [button.layer removeAnimationForKey:@"position"];
+            [button.layer removeAnimationForKey:@"bounds"];
+            [button.layer removeAnimationForKey:@"transform"];
+            [button.layer removeAnimationForKey:@"opacity"];
+        }];
+    } @finally {
+        gLGTInternalPlusUpdateDepth--;
+    }
+}
+
+static CGPoint LGT_RestPlusCenterInBar(UIButton * _Nullable origPlusBtn,
+                                       UIView *bar,
+                                       CGPoint collapsedPlusCenter,
+                                       BOOL * _Nullable outValid) {
+    BOOL valid = NO;
+    CGPoint result = CGPointMake(collapsedPlusCenter.x, -40.0);
+
+    if (origPlusBtn && origPlusBtn.superview &&
+        origPlusBtn.bounds.size.width >= 24.0 &&
+        origPlusBtn.bounds.size.height >= 24.0) {
+        NSValue *restVal = objc_getAssociatedObject(origPlusBtn, kLGTRestPlusCenterKey);
+        if (restVal) {
+            CGPoint pt = [origPlusBtn.superview convertPoint:[restVal CGPointValue] toView:bar];
+            if (pt.y <= -6.0 && pt.y >= -220.0) {
+                result = pt;
+                valid = YES;
+            }
+        }
+        if (!valid) {
+            CGPoint cur = [origPlusBtn.superview convertPoint:origPlusBtn.center toView:bar];
+            if (cur.y <= -6.0 && cur.y >= -220.0) {
+                result = cur;
+                valid = YES;
+            }
+        }
+    }
+
+    if (outValid) *outValid = valid;
+    return result;
 }
 
 static void LGT_ComputeCollapsedLayout(UIView *bar,
@@ -1249,13 +1608,8 @@ static void LGT_ComputeCollapsedLayout(UIView *bar,
         *outCollapsedPlusCenter = collapsedPlusCenter;
     }
 
-    BOOL hasRest = (origPlusBtn && origPlusBtn.superview &&
-                    origPlusBtn.bounds.size.width >= 24.0 &&
-                    origPlusBtn.bounds.size.height >= 24.0);
-    CGPoint restCenter = collapsedPlusCenter;
-    if (hasRest) {
-        restCenter = [origPlusBtn.superview convertPoint:origPlusBtn.center toView:bar];
-    }
+    BOOL hasRest = NO;
+    CGPoint restCenter = LGT_RestPlusCenterInBar(origPlusBtn, bar, collapsedPlusCenter, &hasRest);
     if (outRestPlusCenter) {
         *outRestPlusCenter = restCenter;
     }
@@ -1405,7 +1759,7 @@ static UIVisualEffectView *LGT_EnsureCollapsedPillOnBar(UIView *bar,
     return pill;
 }
 
-static UIButton *LGT_EnsureCollapsedPlusButtonOnBar(UIView *bar, CGRect plusBounds) {
+static UIButton *LGT_EnsureCollapsedPlusButtonOnBar(UIView *bar, UIButton * _Nullable origPlusBtn, CGRect plusBounds) {
     UIButton *btn = objc_getAssociatedObject(bar, kLGTCollapsedPlusKey);
     if (!btn) {
         btn = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -1433,7 +1787,7 @@ static UIButton *LGT_EnsureCollapsedPlusButtonOnBar(UIView *bar, CGRect plusBoun
         btn.bounds = plusBounds;
     }
 
-    LGT_ApplyLiquidGlassToFloatingPlusButton(btn);
+    LGT_ApplyLiquidGlassToFloatingPlusButtonWithSource(btn, origPlusBtn);
     return btn;
 }
 
@@ -1463,6 +1817,7 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
     }
     if (plusBtn) {
         LGT_ApplyLiquidGlassToFloatingPlusButton(plusBtn);
+        LGT_RecordFloatingPlusRestGeometryIfEligible(plusBtn, bar);
     }
 
     BOOL wasCollapsed = LGT_IsQKBottomBarCollapsed(bar);
@@ -1487,7 +1842,7 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
                                &hasRestPlusCenter);
 
     UIVisualEffectView *pill = LGT_EnsureCollapsedPillOnBar(bar, nativeBar, pillBounds, pillCenter, inAnim);
-    UIButton *collapsedPlusBtn = LGT_EnsureCollapsedPlusButtonOnBar(bar, plusBounds);
+    UIButton *collapsedPlusBtn = LGT_EnsureCollapsedPlusButtonOnBar(bar, plusBtn, plusBounds);
     LGT_EnsureBarSubviewOrder(bar, nativeBar);
 
     if (wasCollapsed == collapsed && !animated) {
@@ -1516,8 +1871,7 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
                 collapsedPlusBtn.userInteractionEnabled = YES;
             }
             if (plusBtn) {
-                plusBtn.alpha = 0.0;
-                objc_setAssociatedObject(plusBtn, kLGTDidHideOriginalPlusKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                LGT_HideOriginalPlusWithoutAnimation(plusBtn);
             }
         } else {
             if (nativeBar) {
@@ -1539,8 +1893,7 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
                 collapsedPlusBtn.userInteractionEnabled = NO;
             }
             if (plusBtn && [objc_getAssociatedObject(plusBtn, kLGTDidHideOriginalPlusKey) boolValue]) {
-                plusBtn.alpha = 1.0;
-                objc_setAssociatedObject(plusBtn, kLGTDidHideOriginalPlusKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                LGT_RestoreFloatingPlusToRest(plusBtn);
             }
         }
         return;
@@ -1576,8 +1929,7 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
             collapsedPlusBtn.userInteractionEnabled = YES;
         }
         if (plusBtn) {
-            plusBtn.alpha = 0.0;
-            objc_setAssociatedObject(plusBtn, kLGTDidHideOriginalPlusKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            LGT_HideOriginalPlusWithoutAnimation(plusBtn);
         }
         if (nativeBar) {
             nativeBar.userInteractionEnabled = NO;
@@ -1675,9 +2027,8 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
                 cp.transform = CGAffineTransformIdentity;
                 cp.userInteractionEnabled = NO;
             }
-            if (op && [objc_getAssociatedObject(op, kLGTDidHideOriginalPlusKey) boolValue]) {
-                op.alpha = 1.0;
-                objc_setAssociatedObject(op, kLGTDidHideOriginalPlusKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (op) {
+                LGT_RestoreFloatingPlusToRest(op);
             }
         } else {
             if (nb) {
@@ -1699,11 +2050,16 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
     };
 
     if (animated) {
+        UIViewAnimationOptions animOpts =
+            UIViewAnimationOptionBeginFromCurrentState |
+            UIViewAnimationOptionAllowUserInteraction |
+            UIViewAnimationOptionOverrideInheritedDuration |
+            UIViewAnimationOptionOverrideInheritedCurve;
         [UIView animateWithDuration:0.42
                               delay:0.0
              usingSpringWithDamping:0.84
               initialSpringVelocity:0.35
-                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                            options:animOpts
                          animations:applyChanges
                          completion:finishChanges];
     } else {
@@ -1714,6 +2070,14 @@ static void LGT_SetHomeBarCollapsed(UIView *bar, BOOL collapsed, BOOL animated) 
 
 void LGT_HandleHomeScrollViewDidScroll(UIView *bar, UIScrollView *scrollView) {
     if (!bar || !scrollView) return;
+
+    LGTWeakScrollBox *box = objc_getAssociatedObject(bar, kLGTHomeScrollBoxKey);
+    if (!box || box.scrollView != scrollView) {
+        LGTWeakScrollBox *newBox = [[LGTWeakScrollBox alloc] init];
+        newBox.scrollView = scrollView;
+        objc_setAssociatedObject(bar, kLGTHomeScrollBoxKey, newBox, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
     if (bar.hidden || bar.alpha <= 0.01 ||
         !scrollView.window || scrollView.hidden || scrollView.alpha <= 0.01 ||
         !scrollView.scrollEnabled || scrollView.pagingEnabled) {
@@ -1722,7 +2086,8 @@ void LGT_HandleHomeScrollViewDidScroll(UIView *bar, UIScrollView *scrollView) {
 
     UITabBar *nativeBar = objc_getAssociatedObject(bar, kLGTNativeTabBarKey);
     UIButton *plusBtn = nil;
-    if (!LGT_IsHomePageActive(bar, nativeBar, &plusBtn)) {
+    BOOL homeActive = LGT_IsHomePageActive(bar, nativeBar, &plusBtn);
+    if (!homeActive) {
         if (LGT_IsQKBottomBarCollapsed(bar)) {
             LGT_SetHomeBarCollapsed(bar, NO, YES);
         }
@@ -1743,15 +2108,22 @@ void LGT_HandleHomeScrollViewDidScroll(UIView *bar, UIScrollView *scrollView) {
         state.initialized = YES;
         state.wasDragging = dragging;
         state.lastOffsetY = offsetY;
+        state.lastDeltaY = 0.0;
         state.accumDelta = 0.0;
         return;
     }
 
     CGFloat dy = offsetY - state.lastOffsetY;
     state.lastOffsetY = offsetY;
+    if (fabs(dy) < 120.0) {
+        state.lastDeltaY = dy;
+    }
 
     if (dragging && !state.wasDragging) {
         state.accumDelta = 0.0;
+    }
+    if (dragging && dy > 1.5) {
+        objc_setAssociatedObject(bar, kLGTPillExpandGraceUntilKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     state.wasDragging = dragging;
 
@@ -1776,6 +2148,23 @@ void LGT_HandleHomeScrollViewDidScroll(UIView *bar, UIScrollView *scrollView) {
         return;
     }
 
+    if (!LGT_IsQKBottomBarCollapsed(bar) && plusBtn && !plusBtn.hidden) {
+        NSValue *restVal = objc_getAssociatedObject(plusBtn, kLGTRestPlusCenterKey);
+        if (restVal) {
+            CGFloat dropDelta = (plusBtn.center.y + plusBtn.transform.ty) - [restVal CGPointValue].y;
+            double now = CACurrentMediaTime();
+            double graceUntil = [objc_getAssociatedObject(bar, kLGTPillExpandGraceUntilKey) doubleValue];
+            BOOL inGraceBlock = (now < graceUntil && !(dragging && dy >= -0.5));
+            BOOL draggingUp = (dragging && dy < -1.0);
+            if (dropDelta >= 10.0 && !draggingUp && !inGraceBlock &&
+                (activeGesture || offsetY > topLimit + 2.0)) {
+                state.accumDelta = 0.0;
+                LGT_SetHomeBarCollapsed(bar, YES, YES);
+                return;
+            }
+        }
+    }
+
     if (!activeGesture) {
         state.accumDelta = 0.0;
         return;
@@ -1795,12 +2184,148 @@ void LGT_HandleHomeScrollViewDidScroll(UIView *bar, UIScrollView *scrollView) {
     }
     state.accumDelta += dy;
 
-    if (state.accumDelta > 36.0 && offsetY > topLimit + 56.0) {
+    if (state.accumDelta > 20.0 && offsetY > topLimit + 24.0) {
         state.accumDelta = 0.0;
         LGT_SetHomeBarCollapsed(bar, YES, YES);
-    } else if (state.accumDelta < -32.0 && offsetY < maxOffsetY - 12.0) {
+    } else if (state.accumDelta < -24.0 && offsetY < maxOffsetY - 12.0) {
         state.accumDelta = 0.0;
+        objc_setAssociatedObject(bar,
+                                 kLGTPillExpandGraceUntilKey,
+                                 @(CACurrentMediaTime() + 0.65),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         LGT_SetHomeBarCollapsed(bar, NO, YES);
+    }
+}
+
+void LGT_HandleFloatingPlusDidLayoutOrMove(UIButton *button, UIView * _Nullable bar) {
+    if (!button) return;
+    LGT_ApplyLiquidGlassToFloatingPlusButton(button);
+    if (bar) {
+        LGT_RecordFloatingPlusRestGeometryIfEligible(button, bar);
+    }
+}
+
+void LGT_HandleFloatingPlusImageUpdated(UIButton *button, UIView * _Nullable bar) {
+    if (!button) return;
+    LGT_ApplyLiquidGlassToFloatingPlusButton(button);
+    if (bar) {
+        LGT_RecordFloatingPlusRestGeometryIfEligible(button, bar);
+        UIButton *collapsedPlus = LGT_CollapsedPlusButtonForQKBottomBar(bar);
+        if (collapsedPlus) {
+            LGT_ApplyLiquidGlassToFloatingPlusButtonWithSource(collapsedPlus, button);
+        }
+    }
+}
+
+void LGT_HandleFloatingPlusGeometryChanged(UIButton *button, UIView * _Nullable bar) {
+    if (!button || gLGTInternalPlusUpdateDepth > 0) return;
+    if (!button.window || !button.superview || !bar || bar.hidden || bar.alpha <= 0.01) {
+        return;
+    }
+
+    UITabBar *nativeBar = objc_getAssociatedObject(bar, kLGTNativeTabBarKey);
+    BOOL homeActive = LGT_IsHomePageActiveWithKnownPlus(bar, nativeBar, button);
+    BOOL isCollapsed = LGT_IsQKBottomBarCollapsed(bar);
+    BOOL inAnim = [objc_getAssociatedObject(bar, kLGTInCollapseAnimKey) boolValue];
+
+    LGT_RecordFloatingPlusRestGeometryIfEligible(button, bar);
+
+    NSValue *restVal = objc_getAssociatedObject(button, kLGTRestPlusCenterKey);
+    if (!restVal) {
+        return;
+    }
+
+    CGPoint restCenter = [restVal CGPointValue];
+    CGFloat effectiveY = button.center.y + button.transform.ty;
+    CGFloat dropDelta = effectiveY - restCenter.y;
+
+    UIScrollView *sv = LGT_FindHomeScrollViewNearBar(bar);
+    LGTScrollCollapseState *st = sv ? objc_getAssociatedObject(sv, kLGTScrollCollapseStateKey) : nil;
+
+    double now = CACurrentMediaTime();
+    double graceUntil = [objc_getAssociatedObject(bar, kLGTPillExpandGraceUntilKey) doubleValue];
+    BOOL draggingNow = sv ? sv.isDragging : NO;
+    if (draggingNow && st && st.lastDeltaY > 1.5) {
+        objc_setAssociatedObject(bar, kLGTPillExpandGraceUntilKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        graceUntil = 0.0;
+    }
+    BOOL inGraceBlock = (now < graceUntil && !(draggingNow && (!st || st.lastDeltaY >= -0.5)));
+    BOOL draggingUp = (sv && draggingNow && st && st.lastDeltaY < -1.0);
+
+    if (dropDelta >= 10.0) {
+        if (inGraceBlock || draggingUp) {
+            if (!isCollapsed && !inAnim) {
+                LGT_RestoreFloatingPlusToRest(button);
+            }
+            return;
+        }
+        if (isCollapsed) {
+            LGT_HideOriginalPlusWithoutAnimation(button);
+            return;
+        }
+
+        BOOL scrollTriggered = (!sv ||
+                                sv.isDragging ||
+                                sv.isDecelerating ||
+                                sv.isTracking ||
+                                sv.contentOffset.y > (-sv.adjustedContentInset.top + 2.0));
+        if (homeActive && scrollTriggered) {
+            LGT_HideOriginalPlusWithoutAnimation(button);
+            LGT_SetHomeBarCollapsed(bar, YES, YES);
+        }
+    } else if (dropDelta < 6.0) {
+        BOOL draggingDown = (sv && draggingNow && st && st.lastDeltaY > 2.0);
+        if (isCollapsed && homeActive && !draggingDown) {
+            LGT_SetHomeBarCollapsed(bar, NO, YES);
+        }
+    }
+}
+
+BOOL LGT_ShouldOverrideFloatingPlusAlpha(UIButton *button, CGFloat requestedAlpha, CGFloat *outEffectiveAlpha) {
+    (void)requestedAlpha;
+    if (!button || gLGTInternalPlusUpdateDepth > 0) return NO;
+    if ([objc_getAssociatedObject(button, kLGTDidHideOriginalPlusKey) boolValue]) {
+        if (outEffectiveAlpha) *outEffectiveAlpha = 0.0;
+        return YES;
+    }
+    return NO;
+}
+
+void LGT_HandleFloatingPlusAlphaChanged(UIButton *button, UIView * _Nullable bar, CGFloat requestedAlpha) {
+    if (!button || gLGTInternalPlusUpdateDepth > 0 || !bar || !button.window || button.hidden) return;
+    UITabBar *nativeBar = objc_getAssociatedObject(bar, kLGTNativeTabBarKey);
+    BOOL homeActive = LGT_IsHomePageActiveWithKnownPlus(bar, nativeBar, button);
+    BOOL isCollapsed = LGT_IsQKBottomBarCollapsed(bar);
+    UIScrollView *sv = LGT_FindHomeScrollViewNearBar(bar);
+    LGTScrollCollapseState *st = sv ? objc_getAssociatedObject(sv, kLGTScrollCollapseStateKey) : nil;
+
+    if (requestedAlpha <= 0.05) {
+        if (!isCollapsed && homeActive && sv && (sv.isDragging || sv.isDecelerating)) {
+            LGT_HideOriginalPlusWithoutAnimation(button);
+            LGT_SetHomeBarCollapsed(bar, YES, YES);
+        }
+    } else if (requestedAlpha > 0.5 && isCollapsed && homeActive) {
+        NSValue *restVal = objc_getAssociatedObject(button, kLGTRestPlusCenterKey);
+        BOOL atRest = YES;
+        if (restVal) {
+            CGFloat dropDelta = (button.center.y + button.transform.ty) - [restVal CGPointValue].y;
+            atRest = (dropDelta < 6.0);
+        }
+        BOOL draggingDown = (sv && sv.isDragging && st && st.lastDeltaY > 2.0);
+        if (atRest && !draggingDown) {
+            LGT_SetHomeBarCollapsed(bar, NO, YES);
+        }
+    }
+}
+
+void LGT_HandleFloatingPlusVisibilityChanged(UIButton *button, UIView * _Nullable bar) {
+    if (!button || gLGTInternalPlusUpdateDepth > 0 || !bar) return;
+    UITabBar *nativeBar = objc_getAssociatedObject(bar, kLGTNativeTabBarKey);
+    BOOL homeActive = LGT_IsHomePageActiveWithKnownPlus(bar, nativeBar, button);
+    if (!homeActive && LGT_IsQKBottomBarCollapsed(bar)) {
+        LGT_SetHomeBarCollapsed(bar, NO, YES);
+    } else if (homeActive && !LGT_IsQKBottomBarCollapsed(bar)) {
+        LGT_RecordFloatingPlusRestGeometryIfEligible(button, bar);
     }
 }
 
