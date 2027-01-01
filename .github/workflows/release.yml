@@ -1,0 +1,73 @@
+name: Release dylib
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode (prefer iOS 26+ SDK)
+        run: |
+          SELECTED=""
+          BEST_SDK=0
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app/Contents/Developer" ] || continue
+            VER=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun -sdk iphoneos --show-sdk-version 2>/dev/null || echo "0")
+            MAJOR="${VER%%.*}"
+            if [[ "$MAJOR" =~ ^[0-9]+$ ]] && [ "$MAJOR" -ge "$BEST_SDK" ]; then
+              BEST_SDK="$MAJOR"
+              SELECTED="$app/Contents/Developer"
+            fi
+          done
+          if [ -n "$SELECTED" ]; then
+            sudo xcode-select -s "$SELECTED"
+          fi
+          xcodebuild -version
+          xcrun -sdk iphoneos --show-sdk-version
+
+      - name: Build zero-dependency arm64 dylib
+        env:
+          TWEAK_NAME: LiquidGlassTweak
+          MIN_IOS: "26.0"
+        run: |
+          chmod +x scripts/build.sh
+          ./scripts/build.sh
+          shasum -a 256 dist/*.dylib
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          SHA256="$(shasum -a 256 dist/LiquidGlassTweak.dylib | awk '{print $1}')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          {
+            printf '%s\n' '## 核心特性'
+            printf '%s\n' '- 原生 Liquid Glass 底栏适配：将 `QKCloudHomeBottomBar` 替换为 iOS 26 原生 `UITabBar`，隐藏宿主原底栏并移除底部残留背景，自动延伸内容区与滚动容器底部内边距。'
+            printf '%s\n' '- 首页悬浮「+」液态玻璃与同步收起：将 `QKFloatingBallButton` 改造为 `#2651F5` 通透液态玻璃圆形按钮，滑动时与底栏同步收起为左「首页」胶囊 + 右「+」按钮。'
+            printf '%s\n' '- 深色模式与图标合成优化：修复深色模式下「传输」Tab 图标变蓝色块问题，支持「我的」Tab 头像与外框/角标多层合成。'
+            printf '%s\n' '- 展开防抖与平滑交接：锁定过渡层图标与标签 `bounds`、升级 iOS 26 槽位及原生字体对齐，并用平滑淡入交接消除展开末段按钮抖动。'
+            printf '\n'
+            printf '%s\n' '## 构建校验'
+            printf '%s\n' '- 零外部第三方依赖（仅链接系统 `Foundation`、`UIKit`、`CoreGraphics`、`QuartzCore`）'
+            printf -- '- 架构：`arm64`（`min-ios=26.0`），Tag：`%s`（Commit：`%s`）\n' "${TAG_NAME}" "${SHORT_SHA}"
+            printf -- '- `LiquidGlassTweak.dylib` SHA256：`%s`\n' "${SHA256}"
+          } > release_notes.md
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" dist/*.dylib --clobber
+          else
+            gh release create "${TAG_NAME}" dist/*.dylib \
+              --title "${TAG_NAME} - iOS 26 液态玻璃底栏与首页悬浮按钮适配" \
+              --notes-file release_notes.md
+          fi
