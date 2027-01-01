@@ -1,14 +1,26 @@
 #import "AppBarHooks.h"
 #import "GlassNavBar.h"
 #import "SwizzleHelper.h"
+#import <objc/message.h>
 #import <objc/runtime.h>
+#import <string.h>
 
 static Class gQKBottomBarClass = Nil;
 static Class gHMContainerClass = Nil;
+static Class gQKHomeVCClass = Nil;
+static Class gQKFlutterTabVCClass = Nil;
 
 static void (*gOrigQKBottomBarLayout)(UIView *, SEL) = NULL;
 static void (*gOrigQKBottomBarDidAddSubview)(UIView *, SEL, UIView *) = NULL;
 static UIView * (*gOrigQKBottomBarHitTest)(UIView *, SEL, CGPoint, UIEvent *) = NULL;
+
+static double (*gOrigHomeVCBottomBarHeight)(UIViewController *, SEL) = NULL;
+static void (*gOrigHomeVCSetupConstraintsObj)(UIViewController *, SEL, id) = NULL;
+static void (*gOrigHomeVCSetupConstraintsScalar)(UIViewController *, SEL, long long) = NULL;
+static void (*gOrigFlutterVCSetViewportMetricsPaddings)(UIViewController *, SEL) = NULL;
+static UIEdgeInsets (*gOrigFlutterViewSafeAreaInsets)(UIView *, SEL) = NULL;
+static NSInteger gInHomeVCBarLayoutDepth = 0;
+static NSInteger gInTabFlutterViewportPaddingsDepth = 0;
 
 static void (*gOrigFloatingBallLayout)(UIButton *, SEL) = NULL;
 static void (*gOrigFloatingBallDidMoveToWindow)(UIButton *, SEL) = NULL;
@@ -34,6 +46,86 @@ static void (*gOrigFlutterVCViewDidLayoutSubviews)(UIViewController *, SEL) = NU
 static void (*gOrigFlutterVCViewDidAppear)(UIViewController *, SEL, BOOL) = NULL;
 static void (*gOrigFlutterExVCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
 static void (*gOrigFlutterExVCViewDidAppear)(UIViewController *, SEL, BOOL) = NULL;
+
+static BOOL LGT_CheckMethodArgCountAndChar(Class cls, SEL sel, unsigned int expectedArgs, int argIndex, const char *allowedChars) {
+    if (!cls || !sel) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != expectedArgs) return NO;
+    char *t = (argIndex < 0) ? method_copyReturnType(m) : method_copyArgumentType(m, (unsigned int)argIndex);
+    BOOL ok = (t != NULL && strchr(allowedChars, t[0]) != NULL);
+    if (t) free(t);
+    return ok;
+}
+
+static NSInteger LGT_SafeHomeVCTabIndex(UIViewController *homeVC) {
+    if (!homeVC) return 0;
+    SEL sel = NSSelectorFromString(@"tabIndex");
+    if (![homeVC respondsToSelector:sel]) return 0;
+    Method m = class_getInstanceMethod([homeVC class], sel);
+    if (!m || method_getNumberOfArguments(m) != 2) return 0;
+    char *rt = method_copyReturnType(m);
+    if (!rt) return 0;
+    NSInteger idx = 0;
+    if (rt[0] == 'q' || rt[0] == 'i' || rt[0] == 'l') {
+        idx = (NSInteger)((long long (*)(id, SEL))objc_msgSend)(homeVC, sel);
+    } else if (rt[0] == 'Q' || rt[0] == 'I' || rt[0] == 'L') {
+        idx = (NSInteger)((unsigned long long (*)(id, SEL))objc_msgSend)(homeVC, sel);
+    }
+    free(rt);
+    return idx;
+}
+
+static BOOL LGT_IsHomeTabFlutterContainerVC(UIViewController *vc) {
+    if (!vc || !gQKFlutterTabVCClass) return NO;
+
+    UIViewController *tabVC = nil;
+    if ([vc isKindOfClass:gQKFlutterTabVCClass]) {
+        tabVC = vc;
+    } else if (vc.parentViewController && [vc.parentViewController isKindOfClass:gQKFlutterTabVCClass]) {
+        tabVC = vc.parentViewController;
+    }
+    if (!tabVC) return NO;
+
+    UIViewController *homeParent = tabVC.parentViewController;
+    if (homeParent && gQKHomeVCClass) {
+        if (![homeParent isKindOfClass:gQKHomeVCClass]) {
+            return NO;
+        }
+        SEL transSel = NSSelectorFromString(@"transparentFlutterVC");
+        if (LGT_CheckMethodArgCountAndChar([homeParent class], transSel, 2, -1, "@")) {
+            id transVC = ((id (*)(id, SEL))objc_msgSend)(homeParent, transSel);
+            if (transVC == tabVC || transVC == vc) {
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+static void LGT_ScheduleTabFlutterViewportUpdate(UIViewController *vc) {
+    if (!vc || !LGT_IsHomeTabFlutterContainerVC(vc)) return;
+    SEL updateSel = NSSelectorFromString(@"updateViewportMetricsIfNeeded");
+    UIViewController *target = nil;
+    if (LGT_CheckMethodArgCountAndChar([vc class], updateSel, 2, -1, "v")) {
+        target = vc;
+    } else {
+        for (UIViewController *child in vc.childViewControllers) {
+            if (LGT_CheckMethodArgCountAndChar([child class], updateSel, 2, -1, "v")) {
+                target = child;
+                break;
+            }
+        }
+    }
+    if (!target) return;
+
+    __weak UIViewController *weakTarget = target;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *strongTarget = weakTarget;
+        if (strongTarget && [strongTarget respondsToSelector:updateSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(strongTarget, updateSel);
+        }
+    });
+}
 
 static UIView *LGT_FindQKBottomBarShallow(UIView *root, NSUInteger depth) {
     if (!root || !gQKBottomBarClass || depth > 2) return nil;
@@ -246,6 +338,66 @@ static void hook_tableView_layoutSubviews(UITableView *self, SEL _cmd) {
     }
 }
 
+static double hook_homeVC_bottomBarHeight(UIViewController *self, SEL _cmd) {
+    double orig = gOrigHomeVCBottomBarHeight ? gOrigHomeVCBottomBarHeight(self, _cmd) : 0.0;
+    if (gInHomeVCBarLayoutDepth == 0 && LGT_SafeHomeVCTabIndex(self) != 0) {
+        return 0.0;
+    }
+    return orig;
+}
+
+static void hook_homeVC_setupConstraintsObj(UIViewController *self, SEL _cmd, id arg) {
+    gInHomeVCBarLayoutDepth++;
+    @try {
+        if (gOrigHomeVCSetupConstraintsObj) {
+            gOrigHomeVCSetupConstraintsObj(self, _cmd, arg);
+        }
+    } @finally {
+        gInHomeVCBarLayoutDepth--;
+    }
+}
+
+static void hook_homeVC_setupConstraintsScalar(UIViewController *self, SEL _cmd, long long arg) {
+    gInHomeVCBarLayoutDepth++;
+    @try {
+        if (gOrigHomeVCSetupConstraintsScalar) {
+            gOrigHomeVCSetupConstraintsScalar(self, _cmd, arg);
+        }
+    } @finally {
+        gInHomeVCBarLayoutDepth--;
+    }
+}
+
+static void hook_flutterVC_setViewportMetricsPaddings(UIViewController *self, SEL _cmd) {
+    BOOL stripBottom = LGT_IsHomeTabFlutterContainerVC(self);
+    if (stripBottom) {
+        gInTabFlutterViewportPaddingsDepth++;
+    }
+    @try {
+        if (gOrigFlutterVCSetViewportMetricsPaddings) {
+            gOrigFlutterVCSetViewportMetricsPaddings(self, _cmd);
+        }
+    } @finally {
+        if (stripBottom) {
+            gInTabFlutterViewportPaddingsDepth--;
+        }
+    }
+}
+
+static UIEdgeInsets hook_flutterView_safeAreaInsets(UIView *self, SEL _cmd) {
+    UIEdgeInsets insets = gOrigFlutterViewSafeAreaInsets
+        ? gOrigFlutterViewSafeAreaInsets(self, _cmd)
+        : UIEdgeInsetsZero;
+    if (gInTabFlutterViewportPaddingsDepth > 0) {
+        UIResponder *resp = self.nextResponder;
+        if ([resp isKindOfClass:[UIViewController class]] &&
+            LGT_IsHomeTabFlutterContainerVC((UIViewController *)resp)) {
+            insets.bottom = 0.0;
+        }
+    }
+    return insets;
+}
+
 static void hook_homeVC_viewDidLayoutSubviews(UIViewController *self, SEL _cmd) {
     if (gOrigHomeVCViewDidLayoutSubviews) {
         gOrigHomeVCViewDidLayoutSubviews(self, _cmd);
@@ -265,6 +417,7 @@ static void hook_tabVC_viewDidAppear(UIViewController *self, SEL _cmd, BOOL anim
         gOrigTabVCViewDidAppear(self, _cmd, animated);
     }
     LGT_SyncBottomBarFromVC(self);
+    LGT_ScheduleTabFlutterViewportUpdate(self);
 }
 
 static void hook_flutterVC_viewDidLayoutSubviews(UIViewController *self, SEL _cmd) {
@@ -293,11 +446,14 @@ static void hook_flutterExVC_viewDidAppear(UIViewController *self, SEL _cmd, BOO
         gOrigFlutterExVCViewDidAppear(self, _cmd, animated);
     }
     LGT_SyncBottomBarFromVC(self);
+    LGT_ScheduleTabFlutterViewportUpdate(self);
 }
 
 void LGT_InstallAppBarHooks(void) {
     gQKBottomBarClass = NSClassFromString(@"QKCloudHomeBottomBar");
     gHMContainerClass = NSClassFromString(@"QKCloudHMContainerView");
+    gQKHomeVCClass = NSClassFromString(@"QKCloudHomePageViewController");
+    gQKFlutterTabVCClass = NSClassFromString(@"QKCloudFlutterTabViewController");
 
     if (gQKBottomBarClass) {
         IMP origLayout = NULL;
@@ -419,6 +575,36 @@ void LGT_InstallAppBarHooks(void) {
                                       &origLayout)) {
             gOrigHomeVCViewDidLayoutSubviews = (void (*)(UIViewController *, SEL))origLayout;
         }
+
+        SEL scSel = NSSelectorFromString(@"setupConstraintsWithBringFrontBottomBar:");
+        if (LGT_CheckMethodArgCountAndChar(homeVCCls, scSel, 3, 2, "@")) {
+            IMP origSC = NULL;
+            if (LGT_SwizzleInstanceMethod(homeVCCls,
+                                          scSel,
+                                          (IMP)hook_homeVC_setupConstraintsObj,
+                                          &origSC)) {
+                gOrigHomeVCSetupConstraintsObj = (void (*)(UIViewController *, SEL, id))origSC;
+            }
+        } else if (LGT_CheckMethodArgCountAndChar(homeVCCls, scSel, 3, 2, "BciqlCILQ")) {
+            IMP origSC = NULL;
+            if (LGT_SwizzleInstanceMethod(homeVCCls,
+                                          scSel,
+                                          (IMP)hook_homeVC_setupConstraintsScalar,
+                                          &origSC)) {
+                gOrigHomeVCSetupConstraintsScalar = (void (*)(UIViewController *, SEL, long long))origSC;
+            }
+        }
+
+        SEL bhSel = NSSelectorFromString(@"bottomBarHeight");
+        if (LGT_CheckMethodArgCountAndChar(homeVCCls, bhSel, 2, -1, "d")) {
+            IMP origBH = NULL;
+            if (LGT_SwizzleInstanceMethod(homeVCCls,
+                                          bhSel,
+                                          (IMP)hook_homeVC_bottomBarHeight,
+                                          &origBH)) {
+                gOrigHomeVCBottomBarHeight = (double (*)(UIViewController *, SEL))origBH;
+            }
+        }
     }
 
     // 先 Hook 子类再 Hook 父类，防止继承同一方法实现时产生重复包装
@@ -479,8 +665,42 @@ void LGT_InstallAppBarHooks(void) {
         }
     }
 
+    Class rawFlutterVCCls = NSClassFromString(@"FlutterViewController");
+    SEL vmpSel = NSSelectorFromString(@"setViewportMetricsPaddings");
+    Class targetVmpCls = Nil;
+    if (flutterExVCCls && LGT_CheckMethodArgCountAndChar(flutterExVCCls, vmpSel, 2, -1, "v")) {
+        if (!rawFlutterVCCls ||
+            [flutterExVCCls instanceMethodForSelector:vmpSel] != [rawFlutterVCCls instanceMethodForSelector:vmpSel]) {
+            targetVmpCls = flutterExVCCls;
+        } else {
+            targetVmpCls = rawFlutterVCCls;
+        }
+    } else if (rawFlutterVCCls && LGT_CheckMethodArgCountAndChar(rawFlutterVCCls, vmpSel, 2, -1, "v")) {
+        targetVmpCls = rawFlutterVCCls;
+    }
+    if (targetVmpCls) {
+        IMP origVmp = NULL;
+        if (LGT_SwizzleInstanceMethod(targetVmpCls,
+                                      vmpSel,
+                                      (IMP)hook_flutterVC_setViewportMetricsPaddings,
+                                      &origVmp)) {
+            gOrigFlutterVCSetViewportMetricsPaddings = (void (*)(UIViewController *, SEL))origVmp;
+        }
+    }
+
     Class flutterViewCls = NSClassFromString(@"FlutterView");
     if (flutterViewCls) {
+        SEL safeSel = @selector(safeAreaInsets);
+        if (LGT_CheckMethodArgCountAndChar(flutterViewCls, safeSel, 2, -1, "{")) {
+            IMP origSafe = NULL;
+            if (LGT_SwizzleInstanceMethod(flutterViewCls,
+                                          safeSel,
+                                          (IMP)hook_flutterView_safeAreaInsets,
+                                          &origSafe)) {
+                gOrigFlutterViewSafeAreaInsets = (UIEdgeInsets (*)(UIView *, SEL))origSafe;
+            }
+        }
+
         IMP origBegan = NULL;
         if (LGT_SwizzleInstanceMethod(flutterViewCls,
                                       @selector(touchesBegan:withEvent:),
